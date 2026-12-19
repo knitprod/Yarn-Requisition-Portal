@@ -1,0 +1,6 @@
+{
+  "name": "Yarn Requisition Portal",
+  "description": "Supabase-powered yarn stock summary, requisition challan, approval queue, store issue, and return tracking portal for textile operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
