@@ -30,7 +30,7 @@ interface NavItem {
   key: ActiveRouteKey;
   label: string;
   icon: typeof FileSpreadsheet;
-  alwaysVisible?: boolean;
+  adminOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -39,7 +39,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'approvals', label: 'Approvals', icon: CheckSquare },
   { key: 'store', label: 'Store Issue', icon: PackageCheck },
   { key: 'admin', label: 'Admin Panel', icon: Shield },
-  { key: 'db_status', label: 'DB Status', icon: Activity, alwaysVisible: true },
+  { key: 'db_status', label: 'DB Status', icon: Activity, adminOnly: true },
 ];
 
 export default function App() {
@@ -60,10 +60,15 @@ export default function App() {
 
   const todayDhaka = getDhakaToday();
 
+  const isAdmin = currentUser?.user_type === 'Admin';
+
   const authorizedNav = useMemo(() => {
     if (!currentUser) return [];
     const perms = new Set(currentUser.permissions ?? []);
-    return NAV_ITEMS.filter((item) => item.alwaysVisible || perms.has(item.key as ModuleKey));
+    return NAV_ITEMS.filter((item) => {
+      if (item.adminOnly) return currentUser.user_type === 'Admin';
+      return perms.has(item.key as ModuleKey);
+    });
   }, [currentUser]);
 
   const refreshStockMeta = useCallback(
@@ -357,17 +362,21 @@ export default function App() {
 
   function handleLoginSuccess(user: AppUser) {
     setCurrentUser(user);
-    const firstAllowed = NAV_ITEMS.find((item) => (user.permissions ?? []).includes(item.key as ModuleKey));
-    setActiveTab(firstAllowed?.key ?? 'db_status');
+    const firstAllowed = NAV_ITEMS.find(
+      (item) => !item.adminOnly && (user.permissions ?? []).includes(item.key as ModuleKey)
+    );
+    setActiveTab(firstAllowed?.key ?? (user.user_type === 'Admin' ? 'db_status' : 'summary'));
   }
 
   function handleCurrentUserUpdated(updated: AppUser) {
     setCurrentUser(updated);
-    if (activeTab === 'db_status') return;
+    if (activeTab === 'db_status' && updated.user_type === 'Admin') return;
     const perms = new Set(updated.permissions ?? []);
-    if (!perms.has(activeTab)) {
-      const firstAllowed = NAV_ITEMS.find((item) => perms.has(item.key as ModuleKey));
-      setActiveTab(firstAllowed?.key ?? 'db_status');
+    if (activeTab === 'db_status' || !perms.has(activeTab)) {
+      const firstAllowed = NAV_ITEMS.find(
+        (item) => !item.adminOnly && perms.has(item.key as ModuleKey)
+      );
+      setActiveTab(firstAllowed?.key ?? (updated.user_type === 'Admin' ? 'db_status' : 'summary'));
     }
   }
 
@@ -515,7 +524,7 @@ export default function App() {
                 <span className="hidden sm:inline">Portal</span>
                 <span className="hidden sm:inline" aria-hidden="true">/</span>
                 <span className="font-semibold text-[#0F172A] truncate">
-                  {activeNavItem?.label ?? 'DB Status'}
+                  {activeNavItem?.label ?? 'Dashboard'}
                 </span>
               </div>
             </div>
@@ -577,7 +586,7 @@ export default function App() {
                   currentUser={currentUser}
                   onCurrentUserUpdated={handleCurrentUserUpdated}
                 />
-              ) : (
+              ) : activeTab === 'db_status' && isAdmin ? (
                 <DatabaseStatusView
                   cachedCount={combinations.length}
                   activeStockDate={activeStockDate}
@@ -586,6 +595,10 @@ export default function App() {
                   onRefreshCache={() => refreshStockMeta(includeAllCached, true)}
                   onClearCache={handleClearBrowserCache}
                 />
+              ) : (
+                <div className="rounded-lg border border-[#E2E8F0] bg-white p-8 text-center text-sm text-[#64748B]">
+                  No module assigned to your account. Contact an administrator for access.
+                </div>
               )}
             </div>
           </main>

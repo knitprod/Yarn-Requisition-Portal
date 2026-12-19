@@ -237,17 +237,6 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
                 {submitting ? 'Signing In...' : 'Sign In'}
               </button>
             </form>
-
-            <div className="mt-6 flex items-center justify-between border-t border-[#E2E8F0] pt-4 text-xs text-[#64748B]">
-              <span>Default admin: <span className="font-mono text-[#334155]">admin</span></span>
-              <button
-                type="button"
-                onClick={handleDownloadSchema}
-                className="font-medium text-[#1E3A5F] hover:underline whitespace-nowrap shrink-0"
-              >
-                Download SQL Schema
-              </button>
-            </div>
           </div>
         )}
       </main>
