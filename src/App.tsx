@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  LayoutDashboard,
   FileSpreadsheet,
   ClipboardList,
   CheckSquare,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { LoginView } from './components/LoginView';
+import { DashboardView } from './components/DashboardView';
 import { StockSummaryView } from './components/StockSummaryView';
 import { RequisitionView } from './components/RequisitionView';
 import { ApprovalsView } from './components/ApprovalsView';
@@ -24,16 +26,18 @@ import { extractSupabaseError, requireSupabase } from './lib/supabase';
 import type { ParsedStockInsertRow } from './lib/sheetParser';
 import type { AppUser, ModuleKey, RequisitionRow, StockCombination } from './types';
 
-type ActiveRouteKey = ModuleKey | 'db_status';
+type ActiveRouteKey = ModuleKey | 'dashboard' | 'db_status';
 
 interface NavItem {
   key: ActiveRouteKey;
   label: string;
   icon: typeof FileSpreadsheet;
   rootAdminOnly?: boolean;
+  alwaysVisible?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
+  { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, alwaysVisible: true },
   { key: 'summary', label: 'Stock Summary', icon: FileSpreadsheet },
   { key: 'requisition', label: 'Requisition', icon: ClipboardList },
   { key: 'approvals', label: 'Approvals', icon: CheckSquare },
@@ -61,6 +65,51 @@ interface CombosJsonPayload {
   rows?: unknown[];
 }
 
+interface DistinctOrdersJsonPayload {
+  active_date?: string | null;
+  orders?: unknown[];
+  counts?: unknown[];
+  spinners?: unknown[];
+}
+
+function fastOrderSort(a: string, b: string): number {
+  const al = a.trim().toLowerCase();
+  const bl = b.trim().toLowerCase();
+  const aBlank = al === '(blank)' || al === 'blank';
+  const bBlank = bl === '(blank)' || bl === 'blank';
+  if (aBlank !== bBlank) return aBlank ? 1 : -1;
+  if (al < bl) return -1;
+  if (al > bl) return 1;
+  return 0;
+}
+
+function fastTextSort(a: string, b: string): number {
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  if (al < bl) return -1;
+  if (al > bl) return 1;
+  return 0;
+}
+
+function parseComboTuples(rawRows: unknown[], fallbackDate: string | null): StockCombination[] {
+  return rawRows
+    .filter((entry): entry is unknown[] => Array.isArray(entry))
+    .map((tuple) => {
+      const sQty = Math.round(Number(tuple[4] ?? 0) * 100) / 100;
+      const qQty = Math.round(Number(tuple[5] ?? 0) * 100) / 100;
+      return {
+        allocated_order_wa: String(tuple[0] ?? ''),
+        physical_count: String(tuple[1] ?? ''),
+        physical_lot: String(tuple[2] ?? ''),
+        spinner: String(tuple[3] ?? ''),
+        stock_qty: sQty,
+        queued_qty: qQty,
+        max_qty: Math.max(Math.round((sQty - qQty) * 100) / 100, 0),
+        upload_date: String(tuple[6] ?? fallbackDate ?? ''),
+      };
+    });
+}
+
 const SESSION_STORAGE_KEY = 'yarn_portal_session_v1';
 
 interface StoredSession {
@@ -79,11 +128,11 @@ function readStoredSession(): StoredSession | null {
     const isAdminUser = (user.user_id ?? '').trim().toLowerCase() === 'admin';
     const perms = new Set(Array.isArray(user.permissions) ? user.permissions : []);
     let tab: ActiveRouteKey =
-      parsed.activeTab && validTabs.has(parsed.activeTab) ? parsed.activeTab : 'summary';
-    if (tab === 'db_status' && !isAdminUser) tab = 'summary';
-    if (tab !== 'db_status' && perms.size > 0 && !perms.has(tab)) {
-      const firstAllowed = NAV_ITEMS.find((item) => !item.rootAdminOnly && perms.has(item.key as ModuleKey));
-      tab = firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+      parsed.activeTab && validTabs.has(parsed.activeTab) ? parsed.activeTab : 'dashboard';
+    if (tab === 'db_status' && !isAdminUser) tab = 'dashboard';
+    if (tab !== 'db_status' && tab !== 'dashboard' && perms.size > 0 && !perms.has(tab)) {
+      const firstAllowed = NAV_ITEMS.find((item) => item.alwaysVisible || (!item.rootAdminOnly && perms.has(item.key as ModuleKey)));
+      tab = firstAllowed?.key ?? 'dashboard';
     }
     return {
       user: {
@@ -136,11 +185,20 @@ function clearStoredSession() {
 export default function App() {
   const [initialSession] = useState<StoredSession | null>(() => readStoredSession());
   const [currentUser, setCurrentUser] = useState<AppUser | null>(initialSession?.user ?? null);
-  const [activeTab, setActiveTab] = useState<ActiveRouteKey>(initialSession?.activeTab ?? 'summary');
+  const [activeTab, setActiveTab] = useState<ActiveRouteKey>(initialSession?.activeTab ?? 'dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Browser-cached stock combinations (IndexedDB + React memory) to eliminate repeated DB egress
+  // Two-tier browser-cached stock index:
+  // Tier 1 (IndexedDB, ~25 KB): full distinct orders, counts, spinners even on 368k+ row sheets
+  // Tier 2 (in-memory, on-demand per order): exact combinations (count/lot/spinner/stock/que) for selected orders
   const [combinations, setCombinations] = useState<StockCombination[]>([]);
+  const [availableOrders, setAvailableOrders] = useState<string[]>([]);
+  const [availableCounts, setAvailableCounts] = useState<string[]>([]);
+  const [availableSpinners, setAvailableSpinners] = useState<string[]>([]);
+  const [stockIndexMode, setStockIndexMode] = useState<'full' | 'orders_index'>('orders_index');
+  const [loadingOrder, setLoadingOrder] = useState(false);
+  const loadedOrdersRef = useRef<Set<string>>(new Set());
+
   const [activeStockDate, setActiveStockDate] = useState<string | null>(null);
   const [cacheUpdatedAt, setCacheUpdatedAt] = useState<string | null>(null);
   const [cacheSource, setCacheSource] = useState<'indexeddb' | 'upload' | 'database' | 'none'>('none');
@@ -159,6 +217,7 @@ export default function App() {
     const perms = new Set(currentUser.permissions ?? []);
     const isAdminUser = (currentUser.user_id ?? '').trim().toLowerCase() === 'admin';
     return NAV_ITEMS.filter((item) => {
+      if (item.alwaysVisible) return true;
       if (item.rootAdminOnly) return isAdminUser;
       return perms.has(item.key as ModuleKey);
     });
@@ -175,10 +234,32 @@ export default function App() {
       // 1. Check browser IndexedDB cache first unless user explicitly requested a network sync
       if (!forceNetwork) {
         const cached = await readStockCache(includeAllDates);
-        if (cached && cached.combinations.length > 0 && !isLikelyTruncatedCache(cached.combinations)) {
-          setCombinations(cached.combinations);
-          setActiveStockDate(cached.activeStockDate);
-          setCacheUpdatedAt(cached.updatedAt);
+        const hasOrdersCache =
+          cached?.mode === 'orders_index' && Array.isArray(cached.orders) && cached.orders.length > 0;
+        const hasFullCache =
+          cached &&
+          cached.mode !== 'orders_index' &&
+          cached.combinations.length > 0 &&
+          cached.combinations.length < 50000 &&
+          !isLikelyTruncatedCache(cached.combinations);
+
+        if (hasOrdersCache || hasFullCache) {
+          if (hasOrdersCache && cached) {
+            setStockIndexMode('orders_index');
+            setAvailableOrders(cached.orders ?? []);
+            setAvailableCounts(cached.counts ?? []);
+            setAvailableSpinners(cached.spinners ?? []);
+            setCombinations([]);
+            loadedOrdersRef.current.clear();
+          } else if (cached) {
+            setStockIndexMode('full');
+            setCombinations(cached.combinations);
+            setAvailableOrders([]);
+            setAvailableCounts([]);
+            setAvailableSpinners([]);
+          }
+          setActiveStockDate(cached!.activeStockDate);
+          setCacheUpdatedAt(cached!.updatedAt);
           setCacheSource('indexeddb');
 
           // Tiny ~20-byte check so non-admin users automatically receive new uploads from other devices
@@ -186,7 +267,7 @@ export default function App() {
             const client = requireSupabase();
             const dateRes = await client.rpc('get_active_stock_date');
             const latestDate = !dateRes.error && dateRes.data ? String(dateRes.data) : null;
-            if (!latestDate || latestDate === cached.activeStockDate) {
+            if (!latestDate || latestDate === cached!.activeStockDate) {
               return;
             }
           } catch {
@@ -199,11 +280,48 @@ export default function App() {
       // 2. Fetch from Supabase only when cache is empty/stale or user clicks Refresh/Sync
       try {
         const client = requireSupabase();
+        loadedOrdersRef.current.clear();
+
+        // Primary path (Tier 1): ultra-lightweight distinct orders/counts/spinners (~25 KB even on 368k+ rows)
+        const ordersRes = await client.rpc('get_stock_distinct_orders_json', {
+          p_include_all_dates: includeAllDates,
+        });
+
+        if (!ordersRes.error && ordersRes.data && typeof ordersRes.data === 'object') {
+          const payload = ordersRes.data as DistinctOrdersJsonPayload;
+          const resolvedDate = payload.active_date ? String(payload.active_date) : null;
+          const orders = Array.isArray(payload.orders) ? payload.orders.map((v) => String(v)) : [];
+          const counts = Array.isArray(payload.counts) ? payload.counts.map((v) => String(v)) : [];
+          const spinners = Array.isArray(payload.spinners) ? payload.spinners.map((v) => String(v)) : [];
+          const nowIso = new Date().toISOString();
+
+          setStockIndexMode('orders_index');
+          setActiveStockDate(resolvedDate);
+          setAvailableOrders(orders);
+          setAvailableCounts(counts);
+          setAvailableSpinners(spinners);
+          setCombinations([]);
+          setCacheUpdatedAt(nowIso);
+          setCacheSource('database');
+
+          await writeStockCache({
+            activeStockDate: resolvedDate,
+            includeAllDates,
+            updatedAt: nowIso,
+            mode: 'orders_index',
+            orders,
+            counts,
+            spinners,
+            combinations: [],
+          });
+          return;
+        }
+
+        // Secondary fallback: single-row JSONB combinations RPC (if new Tier-1 RPC hasn't been run yet)
         let resolvedDate: string | null = null;
         let finalCombos: StockCombination[] = [];
         let truncatedNotice: string | null = null;
 
-        // Primary path: single-row JSONB RPC bypasses Supabase PostgREST's default 1,000-row cap
         const jsonRes = await client.rpc('get_stock_combinations_json', {
           p_include_all_dates: includeAllDates,
         });
@@ -212,24 +330,43 @@ export default function App() {
           const payload = jsonRes.data as CombosJsonPayload;
           resolvedDate = payload.active_date ? String(payload.active_date) : null;
           const rawRows = Array.isArray(payload.rows) ? payload.rows : [];
-          finalCombos = rawRows
-            .filter((entry): entry is unknown[] => Array.isArray(entry))
-            .map((tuple) => {
-              const sQty = Math.round(Number(tuple[4] ?? 0) * 100) / 100;
-              const qQty = Math.round(Number(tuple[5] ?? 0) * 100) / 100;
-              return {
-                allocated_order_wa: String(tuple[0] ?? ''),
-                physical_count: String(tuple[1] ?? ''),
-                physical_lot: String(tuple[2] ?? ''),
-                spinner: String(tuple[3] ?? ''),
-                stock_qty: sQty,
-                queued_qty: qQty,
-                max_qty: Math.max(Math.round((sQty - qQty) * 100) / 100, 0),
-                upload_date: String(tuple[6] ?? resolvedDate ?? ''),
-              };
-            });
+          finalCombos = parseComboTuples(rawRows, resolvedDate);
+
           if (payload.truncated) {
-            truncatedNotice = `Loaded first ${finalCombos.length.toLocaleString()} of ${Number(payload.total_count ?? finalCombos.length).toLocaleString()} yarn combinations.`;
+            // Do NOT show a scary 50k red banner; keep unique lists and let per-order on-demand lookup handle any order!
+            const ordSet = new Set<string>();
+            const cntSet = new Set<string>();
+            const spnSet = new Set<string>();
+            for (const row of finalCombos) {
+              if (row.allocated_order_wa.trim()) ordSet.add(row.allocated_order_wa.trim());
+              if (row.physical_count.trim()) cntSet.add(row.physical_count.trim());
+              if (row.spinner.trim()) spnSet.add(row.spinner.trim());
+            }
+            const orders = Array.from(ordSet).sort(fastOrderSort);
+            const counts = Array.from(cntSet).sort(fastTextSort);
+            const spinners = Array.from(spnSet).sort(fastTextSort);
+            const nowIso = new Date().toISOString();
+
+            setStockIndexMode('orders_index');
+            setActiveStockDate(resolvedDate);
+            setAvailableOrders(orders);
+            setAvailableCounts(counts);
+            setAvailableSpinners(spinners);
+            setCombinations(finalCombos);
+            setCacheUpdatedAt(nowIso);
+            setCacheSource('database');
+
+            await writeStockCache({
+              activeStockDate: resolvedDate,
+              includeAllDates,
+              updatedAt: nowIso,
+              mode: 'orders_index',
+              orders,
+              counts,
+              spinners,
+              combinations: [],
+            });
+            return;
           }
         } else {
           // Legacy fallback when get_stock_combinations_json has not been run in Supabase yet
@@ -352,6 +489,10 @@ export default function App() {
           }
         }
 
+        setStockIndexMode('full');
+        setAvailableOrders([]);
+        setAvailableCounts([]);
+        setAvailableSpinners([]);
         setActiveStockDate(resolvedDate);
         const nowIso = new Date().toISOString();
         setCombinations(finalCombos);
@@ -363,6 +504,7 @@ export default function App() {
           activeStockDate: resolvedDate,
           includeAllDates,
           updatedAt: nowIso,
+          mode: 'full',
           combinations: finalCombos,
         });
       } catch (err) {
@@ -370,6 +512,119 @@ export default function App() {
       }
     },
     [currentUserId]
+  );
+
+  // Tier 2: load exact combinations (count/lot/spinner/stock/queued) for a single selected Order Number
+  const ensureOrderLoaded = useCallback(
+    async (rawOrder: string) => {
+      const orderTrim = rawOrder.trim();
+      if (!orderTrim) return;
+      const orderKey = orderTrim.toLowerCase();
+      if (stockIndexMode === 'full' && combinations.length > 0 && combinations.length < 50000) return;
+      if (loadedOrdersRef.current.has(orderKey)) return;
+
+      setLoadingOrder(true);
+      try {
+        const client = requireSupabase();
+        let fetchedRows: StockCombination[] = [];
+
+        const rpcRes = await client.rpc('get_stock_combinations_for_order', {
+          p_order: orderTrim,
+          p_include_all_dates: includeAllCached,
+        });
+
+        if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+          const payload = rpcRes.data as CombosJsonPayload;
+          const resolvedDate = payload.active_date ? String(payload.active_date) : activeStockDate;
+          const rawRows = Array.isArray(payload.rows) ? payload.rows : [];
+          fetchedRows = parseComboTuples(rawRows, resolvedDate);
+        } else {
+          // Direct indexed fallback when get_stock_combinations_for_order hasn't been executed in SQL yet
+          let stockQ = client
+            .from('stock_summary')
+            .select('upload_date, allocated_order_wa, physical_count, physical_lot, spinner, stock_qty')
+            .eq('allocated_order_wa', orderTrim)
+            .limit(1000);
+          if (!includeAllCached && activeStockDate) {
+            stockQ = stockQ.eq('upload_date', activeStockDate);
+          }
+
+          const [stockRes, reqRes] = await Promise.all([
+            stockQ,
+            client
+              .from('requisitions')
+              .select('allocated_order_wa, physical_count, physical_lot, spinner, required_qty')
+              .eq('allocated_order_wa', orderTrim)
+              .in('status', ['Pending Approval', 'Approved']),
+          ]);
+
+          if (stockRes.error) throw stockRes.error;
+
+          const queueMap = new Map<string, number>();
+          if (!reqRes.error && Array.isArray(reqRes.data)) {
+            for (const r of reqRes.data) {
+              const k = [
+                String(r.allocated_order_wa ?? '').trim().toLowerCase(),
+                String(r.physical_count ?? '').trim().toLowerCase(),
+                String(r.physical_lot ?? '').trim().toLowerCase(),
+                String(r.spinner ?? '').trim().toLowerCase(),
+              ].join('|');
+              queueMap.set(k, (queueMap.get(k) ?? 0) + Number(r.required_qty ?? 0));
+            }
+          }
+
+          const aggMap = new Map<string, StockCombination>();
+          for (const row of stockRes.data ?? []) {
+            const o = String(row.allocated_order_wa ?? '').trim();
+            const c = String(row.physical_count ?? '').trim();
+            const l = String(row.physical_lot ?? '').trim();
+            const s = String(row.spinner ?? '').trim();
+            const k = `${o.toLowerCase()}|${c.toLowerCase()}|${l.toLowerCase()}|${s.toLowerCase()}`;
+            const existing = aggMap.get(k);
+            if (existing) {
+              existing.stock_qty += Number(row.stock_qty ?? 0);
+              if (String(row.upload_date) > existing.upload_date) {
+                existing.upload_date = String(row.upload_date);
+              }
+            } else {
+              aggMap.set(k, {
+                allocated_order_wa: o,
+                physical_count: c,
+                physical_lot: l,
+                spinner: s,
+                stock_qty: Number(row.stock_qty ?? 0),
+                queued_qty: 0,
+                max_qty: 0,
+                upload_date: String(row.upload_date ?? activeStockDate ?? ''),
+              });
+            }
+          }
+
+          fetchedRows = Array.from(aggMap.values()).map((item) => {
+            const k = `${item.allocated_order_wa.toLowerCase()}|${item.physical_count.toLowerCase()}|${item.physical_lot.toLowerCase()}|${item.spinner.toLowerCase()}`;
+            const sQty = Math.round(item.stock_qty * 100) / 100;
+            const qQty = Math.round((queueMap.get(k) ?? 0) * 100) / 100;
+            return {
+              ...item,
+              stock_qty: sQty,
+              queued_qty: qQty,
+              max_qty: Math.max(Math.round((sQty - qQty) * 100) / 100, 0),
+            };
+          });
+        }
+
+        loadedOrdersRef.current.add(orderKey);
+        setCombinations((prev) => {
+          const withoutOrder = prev.filter((r) => r.allocated_order_wa.trim().toLowerCase() !== orderKey);
+          return [...withoutOrder, ...fetchedRows];
+        });
+      } catch (err) {
+        setMetaError(`[Load order ${orderTrim}] ${extractSupabaseError(err, 'Failed to load yarn lots for selected order.')}`);
+      } finally {
+        setLoadingOrder(false);
+      }
+    },
+    [activeStockDate, combinations.length, includeAllCached, stockIndexMode]
   );
 
   // Rebuild dropdown cache straight from newly uploaded Excel/CSV rows (ZERO DB download egress!)
@@ -432,16 +687,52 @@ export default function App() {
       });
 
       const nowIso = new Date().toISOString();
+      loadedOrdersRef.current.clear();
       setActiveStockDate(uploadDate);
-      setCombinations(builtList);
       setCacheUpdatedAt(nowIso);
       setCacheSource('upload');
-      await writeStockCache({
-        activeStockDate: uploadDate,
-        includeAllDates: false,
-        updatedAt: nowIso,
-        combinations: builtList,
-      });
+
+      if (builtList.length > 5000) {
+        const ordSet = new Set<string>();
+        const cntSet = new Set<string>();
+        const spnSet = new Set<string>();
+        for (const item of builtList) {
+          if (item.allocated_order_wa.trim()) ordSet.add(item.allocated_order_wa.trim());
+          if (item.physical_count.trim()) cntSet.add(item.physical_count.trim());
+          if (item.spinner.trim()) spnSet.add(item.spinner.trim());
+        }
+        const orders = Array.from(ordSet).sort(fastOrderSort);
+        const counts = Array.from(cntSet).sort(fastTextSort);
+        const spinners = Array.from(spnSet).sort(fastTextSort);
+        setStockIndexMode('orders_index');
+        setAvailableOrders(orders);
+        setAvailableCounts(counts);
+        setAvailableSpinners(spinners);
+        setCombinations([]);
+        await writeStockCache({
+          activeStockDate: uploadDate,
+          includeAllDates: false,
+          updatedAt: nowIso,
+          mode: 'orders_index',
+          orders,
+          counts,
+          spinners,
+          combinations: [],
+        });
+      } else {
+        setStockIndexMode('full');
+        setAvailableOrders([]);
+        setAvailableCounts([]);
+        setAvailableSpinners([]);
+        setCombinations(builtList);
+        await writeStockCache({
+          activeStockDate: uploadDate,
+          includeAllDates: false,
+          updatedAt: nowIso,
+          mode: 'full',
+          combinations: builtList,
+        });
+      }
     },
     []
   );
@@ -482,23 +773,28 @@ export default function App() {
           return row;
         });
 
-        if (changed) {
+        if (changed && stockIndexMode === 'full') {
           void writeStockCache({
             activeStockDate,
             includeAllDates: includeAllCached,
             updatedAt: new Date().toISOString(),
+            mode: 'full',
             combinations: next,
           });
         }
         return changed ? next : prev;
       });
     },
-    [activeStockDate, includeAllCached]
+    [activeStockDate, includeAllCached, stockIndexMode]
   );
 
   const handleClearBrowserCache = useCallback(async () => {
     await clearStockCache();
+    loadedOrdersRef.current.clear();
     setCombinations([]);
+    setAvailableOrders([]);
+    setAvailableCounts([]);
+    setAvailableSpinners([]);
     setCacheUpdatedAt(null);
     setCacheSource('none');
   }, []);
@@ -548,12 +844,10 @@ export default function App() {
         const isAdminUser = refreshed.user_id.trim().toLowerCase() === 'admin';
         const perms = new Set(refreshed.permissions);
         setActiveTab((prevTab) => {
+          if (prevTab === 'dashboard') return prevTab;
           if (prevTab === 'db_status' && isAdminUser) return prevTab;
           if (prevTab !== 'db_status' && perms.has(prevTab)) return prevTab;
-          const firstAllowed = NAV_ITEMS.find(
-            (item) => !item.rootAdminOnly && perms.has(item.key as ModuleKey)
-          );
-          return firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+          return 'dashboard';
         });
       } catch {
         // Keep restored session on transient network failure
@@ -566,11 +860,7 @@ export default function App() {
 
   function handleLoginSuccess(user: AppUser) {
     setCurrentUser(user);
-    const isAdminUser = (user.user_id ?? '').trim().toLowerCase() === 'admin';
-    const firstAllowed = NAV_ITEMS.find(
-      (item) => !item.rootAdminOnly && (user.permissions ?? []).includes(item.key as ModuleKey)
-    );
-    const nextTab = firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+    const nextTab: ActiveRouteKey = 'dashboard';
     setActiveTab(nextTab);
     writeStoredSession(user, nextTab);
   }
@@ -578,16 +868,13 @@ export default function App() {
   function handleCurrentUserUpdated(updated: AppUser) {
     setCurrentUser(updated);
     const isAdminUser = (updated.user_id ?? '').trim().toLowerCase() === 'admin';
-    if (activeTab === 'db_status' && isAdminUser) {
+    if (activeTab === 'dashboard' || (activeTab === 'db_status' && isAdminUser)) {
       writeStoredSession(updated, activeTab);
       return;
     }
     const perms = new Set(updated.permissions ?? []);
     if (activeTab === 'db_status' || !perms.has(activeTab)) {
-      const firstAllowed = NAV_ITEMS.find(
-        (item) => !item.rootAdminOnly && perms.has(item.key as ModuleKey)
-      );
-      const nextTab = firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+      const nextTab: ActiveRouteKey = 'dashboard';
       setActiveTab(nextTab);
       writeStoredSession(updated, nextTab);
     } else {
@@ -767,10 +1054,17 @@ export default function App() {
                 </div>
               )}
 
-              {activeTab === 'summary' ? (
+              {activeTab === 'dashboard' ? (
+                <DashboardView activeStockDate={activeStockDate} />
+              ) : activeTab === 'summary' ? (
                 <StockSummaryView
                   currentUser={currentUser}
                   combinations={combinations}
+                  availableOrders={availableOrders}
+                  availableCounts={availableCounts}
+                  availableSpinners={availableSpinners}
+                  loadingOrder={loadingOrder}
+                  onEnsureOrderLoaded={ensureOrderLoaded}
                   activeStockDate={activeStockDate}
                   onRefreshStockMeta={refreshStockMeta}
                   onStockUploadedLocally={handleStockUploadedLocally}
@@ -779,6 +1073,11 @@ export default function App() {
                 <RequisitionView
                   currentUser={currentUser}
                   combinations={combinations}
+                  availableOrders={availableOrders}
+                  availableCounts={availableCounts}
+                  availableSpinners={availableSpinners}
+                  loadingOrder={loadingOrder}
+                  onEnsureOrderLoaded={ensureOrderLoaded}
                   activeStockDate={activeStockDate}
                   onRefreshDropdowns={() => refreshStockMeta(includeAllCached, true)}
                   onPatchCombination={handlePatchCombination}
@@ -805,7 +1104,9 @@ export default function App() {
                 />
               ) : activeTab === 'db_status' && isRootAdmin ? (
                 <DatabaseStatusView
-                  cachedCount={combinations.length}
+                  cachedCount={stockIndexMode === 'orders_index' ? availableOrders.length : combinations.length}
+                  cachedLabel={stockIndexMode === 'orders_index' ? 'orders cached' : 'items'}
+                  loadedLotsCount={stockIndexMode === 'orders_index' ? combinations.length : undefined}
                   activeStockDate={activeStockDate}
                   cacheUpdatedAt={cacheUpdatedAt}
                   cacheSource={cacheSource}

@@ -8,6 +8,10 @@ export interface CachedStockMeta {
   activeStockDate: string | null;
   includeAllDates: boolean;
   updatedAt: string;
+  mode?: 'full' | 'orders_index';
+  orders?: string[];
+  counts?: string[];
+  spinners?: string[];
   combinations: StockCombination[];
 }
 

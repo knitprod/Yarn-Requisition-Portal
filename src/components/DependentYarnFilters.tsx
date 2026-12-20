@@ -4,6 +4,11 @@ import type { StockCombination, YarnFilterSelection } from '../types';
 
 interface DependentYarnFiltersProps {
   combinations: StockCombination[];
+  availableOrders?: string[];
+  availableCounts?: string[];
+  availableSpinners?: string[];
+  loadingOrder?: boolean;
+  onOrderSelected?: (order: string) => void | Promise<void>;
   value: YarnFilterSelection;
   onChange: (next: YarnFilterSelection) => void;
   idPrefix: string;
@@ -39,6 +44,11 @@ function matchesNorm(rowVal: string, targetLower: string): boolean {
 
 export function DependentYarnFilters({
   combinations,
+  availableOrders,
+  availableCounts,
+  availableSpinners,
+  loadingOrder = false,
+  onOrderSelected,
   value,
   onChange,
   idPrefix,
@@ -50,6 +60,10 @@ export function DependentYarnFilters({
   const selCount = value.physical_count.trim().toLowerCase();
   const selLot = value.physical_lot.trim().toLowerCase();
   const selSpinner = value.spinner.trim().toLowerCase();
+
+  const hasFullOrderIndex = Array.isArray(availableOrders) && availableOrders.length > 0;
+  const hasFullCountIndex = Array.isArray(availableCounts) && availableCounts.length > 0;
+  const hasFullSpinnerIndex = Array.isArray(availableSpinners) && availableSpinners.length > 0;
 
   // Single-pass extraction for all 4 dependent dropdowns using browser-cached memory (no DB queries, no slow localeCompare)
   const { orderOptions, countOptions, lotOptions, spinnerOptions } = useMemo(() => {
@@ -88,13 +102,38 @@ export function DependentYarnFilters({
       }
     }
 
+    // Use the full lightweight Tier-1 index when available so orders beyond 50k rows are always selectable
+    const useFullOrders = hasFullOrderIndex && !selCount && !selLot && !selSpinner;
+    const useFullCounts = hasFullCountIndex && !selOrder && !selLot && !selSpinner;
+    const useFullSpinners = hasFullSpinnerIndex && !selOrder && !selCount && !selLot;
+
     return {
-      orderOptions: Array.from(orders.values()).sort(fastOrderCompare),
-      countOptions: Array.from(counts.values()).sort(fastCompare),
+      orderOptions: useFullOrders
+        ? availableOrders!
+        : hasFullOrderIndex && orders.size === 0 && !selOrder
+        ? availableOrders!
+        : Array.from(orders.values()).sort(fastOrderCompare),
+      countOptions: useFullCounts
+        ? availableCounts!
+        : Array.from(counts.values()).sort(fastCompare),
       lotOptions: Array.from(lots.values()).sort(fastCompare),
-      spinnerOptions: Array.from(spinners.values()).sort(fastCompare),
+      spinnerOptions: useFullSpinners
+        ? availableSpinners!
+        : Array.from(spinners.values()).sort(fastCompare),
     };
-  }, [combinations, selOrder, selCount, selLot, selSpinner]);
+  }, [
+    combinations,
+    availableOrders,
+    availableCounts,
+    availableSpinners,
+    hasFullOrderIndex,
+    hasFullCountIndex,
+    hasFullSpinnerIndex,
+    selOrder,
+    selCount,
+    selLot,
+    selSpinner,
+  ]);
 
   function pruneInvalid(next: YarnFilterSelection): YarnFilterSelection {
     const nOrder = next.allocated_order_wa.trim().toLowerCase();
@@ -138,6 +177,17 @@ export function DependentYarnFilters({
         onChange={(nextOrder) => {
           if (!nextOrder && resetChildrenOnOrderClear) {
             onChange({ allocated_order_wa: '', physical_count: '', physical_lot: '', spinner: '' });
+            return;
+          }
+          if (nextOrder && onOrderSelected) {
+            // Reset children when switching to a brand-new order so dependent options populate cleanly
+            const switchingOrder = nextOrder.trim().toLowerCase() !== value.allocated_order_wa.trim().toLowerCase();
+            if (switchingOrder && resetChildrenOnOrderClear) {
+              onChange({ allocated_order_wa: nextOrder, physical_count: '', physical_lot: '', spinner: '' });
+            } else {
+              onChange(pruneInvalid({ ...value, allocated_order_wa: nextOrder }));
+            }
+            void onOrderSelected(nextOrder);
           } else {
             onChange(pruneInvalid({ ...value, allocated_order_wa: nextOrder }));
           }
@@ -150,37 +200,55 @@ export function DependentYarnFilters({
       <SearchableComboBox
         id={`${idPrefix}-count`}
         label="Yarn Count"
-        placeholder="Select Yarn Count"
+        placeholder={loadingOrder ? 'Loading counts...' : 'Select Yarn Count'}
         options={countOptions}
         value={value.physical_count}
         onChange={(nextCount) => onChange(pruneInvalid({ ...value, physical_count: nextCount }))}
         required={required}
         disabled={disabled}
         mono
-        emptyText={value.allocated_order_wa ? 'No counts for this order' : 'No counts available'}
+        emptyText={
+          loadingOrder
+            ? 'Loading counts for this order...'
+            : value.allocated_order_wa
+            ? 'No counts for this order'
+            : 'No counts available'
+        }
       />
       <SearchableComboBox
         id={`${idPrefix}-lot`}
         label="Yarn Lot"
-        placeholder="Select Yarn Lot"
+        placeholder={loadingOrder ? 'Loading lots...' : 'Select Yarn Lot'}
         options={lotOptions}
         value={value.physical_lot}
         onChange={(nextLot) => onChange(pruneInvalid({ ...value, physical_lot: nextLot }))}
         required={required}
         disabled={disabled}
         mono
-        emptyText={value.allocated_order_wa ? 'No lots matching selection' : 'No lots available'}
+        emptyText={
+          loadingOrder
+            ? 'Loading lots for this order...'
+            : value.allocated_order_wa
+            ? 'No lots matching selection'
+            : 'Select an Order first or no lots'
+        }
       />
       <SearchableComboBox
         id={`${idPrefix}-spinner`}
         label="Spinner"
-        placeholder="Select Spinner"
+        placeholder={loadingOrder ? 'Loading spinners...' : 'Select Spinner'}
         options={spinnerOptions}
         value={value.spinner}
         onChange={(nextSpinner) => onChange(pruneInvalid({ ...value, spinner: nextSpinner }))}
         required={required}
         disabled={disabled}
-        emptyText={value.allocated_order_wa ? 'No spinners matching selection' : 'No spinners available'}
+        emptyText={
+          loadingOrder
+            ? 'Loading spinners for this order...'
+            : value.allocated_order_wa
+            ? 'No spinners matching selection'
+            : 'No spinners available'
+        }
       />
     </div>
   );

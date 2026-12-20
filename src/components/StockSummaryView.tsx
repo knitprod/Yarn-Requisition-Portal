@@ -10,6 +10,11 @@ import type { ParsedStockInsertRow } from '../lib/sheetParser';
 interface StockSummaryViewProps {
   currentUser: AppUser;
   combinations: StockCombination[];
+  availableOrders?: string[];
+  availableCounts?: string[];
+  availableSpinners?: string[];
+  loadingOrder?: boolean;
+  onEnsureOrderLoaded?: (order: string) => Promise<void>;
   activeStockDate: string | null;
   onRefreshStockMeta: (includeAllDates?: boolean, forceNetwork?: boolean) => Promise<void>;
   onStockUploadedLocally: (uploadDate: string, uploadedRows: ParsedStockInsertRow[]) => Promise<void>;
@@ -21,6 +26,11 @@ const UPLOAD_CHUNK_SIZE = 250;
 export function StockSummaryView({
   currentUser,
   combinations,
+  availableOrders,
+  availableCounts,
+  availableSpinners,
+  loadingOrder,
+  onEnsureOrderLoaded,
   activeStockDate,
   onRefreshStockMeta,
   onStockUploadedLocally,
@@ -573,6 +583,11 @@ export function StockSummaryView({
         <DependentYarnFilters
           idPrefix="summary"
           combinations={combinations}
+          availableOrders={availableOrders}
+          availableCounts={availableCounts}
+          availableSpinners={availableSpinners}
+          loadingOrder={loadingOrder}
+          onOrderSelected={onEnsureOrderLoaded}
           value={filters}
           onChange={handleFiltersChange}
         />

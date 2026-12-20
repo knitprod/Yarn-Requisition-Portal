@@ -23,6 +23,11 @@ import {
 interface RequisitionViewProps {
   currentUser: AppUser;
   combinations: StockCombination[];
+  availableOrders?: string[];
+  availableCounts?: string[];
+  availableSpinners?: string[];
+  loadingOrder?: boolean;
+  onEnsureOrderLoaded?: (order: string) => Promise<void>;
   activeStockDate: string | null;
   onRefreshDropdowns?: () => Promise<void>;
   onPatchCombination: (
@@ -37,6 +42,11 @@ type SubTab = 'requisition' | 'return';
 export function RequisitionView({
   currentUser,
   combinations,
+  availableOrders,
+  availableCounts,
+  availableSpinners,
+  loadingOrder,
+  onEnsureOrderLoaded,
   activeStockDate,
   onRefreshDropdowns,
   onPatchCombination,
@@ -507,6 +517,11 @@ export function RequisitionView({
               <DependentYarnFilters
                 idPrefix="req"
                 combinations={combinations}
+                availableOrders={availableOrders}
+                availableCounts={availableCounts}
+                availableSpinners={availableSpinners}
+                loadingOrder={loadingOrder}
+                onOrderSelected={onEnsureOrderLoaded}
                 value={reqFilters}
                 onChange={(next) => {
                   setReqFilters(next);
@@ -521,27 +536,39 @@ export function RequisitionView({
                 <div className="px-4 py-3">
                   <div className="text-[11px] font-medium text-[#64748B]">Stock Qty</div>
                   <div className="mt-0.5 font-mono text-lg font-semibold text-[#0F172A] tabular-nums">
-                    {reqFilters.allocated_order_wa ? formatQty(selectionStats.stock) : '—'}
+                    {!reqFilters.allocated_order_wa
+                      ? '—'
+                      : loadingOrder && selectionStats.matchedCount === 0
+                      ? '...'
+                      : formatQty(selectionStats.stock)}
                   </div>
                 </div>
                 <div className="px-4 py-3">
                   <div className="text-[11px] font-medium text-[#64748B]">Que (Pending + Approved)</div>
                   <div className="mt-0.5 font-mono text-lg font-semibold text-[#B45309] tabular-nums">
-                    {reqFilters.allocated_order_wa ? formatQty(selectionStats.queued) : '—'}
+                    {!reqFilters.allocated_order_wa
+                      ? '—'
+                      : loadingOrder && selectionStats.matchedCount === 0
+                      ? '...'
+                      : formatQty(selectionStats.queued)}
                   </div>
                 </div>
                 <div className="px-4 py-3">
                   <div className="text-[11px] font-medium text-[#64748B]">Max Available</div>
                   <div
                     className={`mt-0.5 font-mono text-lg font-semibold tabular-nums ${
-                      reqFilters.allocated_order_wa
+                      reqFilters.allocated_order_wa && !(loadingOrder && selectionStats.matchedCount === 0)
                         ? selectionStats.max > 0
                           ? 'text-[#15803D]'
                           : 'text-[#B91C1C]'
                         : 'text-[#0F172A]'
                     }`}
                   >
-                    {reqFilters.allocated_order_wa ? formatQty(selectionStats.max) : '—'}
+                    {!reqFilters.allocated_order_wa
+                      ? '—'
+                      : loadingOrder && selectionStats.matchedCount === 0
+                      ? '...'
+                      : formatQty(selectionStats.max)}
                   </div>
                 </div>
               </div>
@@ -780,6 +807,11 @@ export function RequisitionView({
               <DependentYarnFilters
                 idPrefix="rtn"
                 combinations={combinations}
+                availableOrders={availableOrders}
+                availableCounts={availableCounts}
+                availableSpinners={availableSpinners}
+                loadingOrder={loadingOrder}
+                onOrderSelected={onEnsureOrderLoaded}
                 value={rtnFilters}
                 onChange={setRtnFilters}
                 required

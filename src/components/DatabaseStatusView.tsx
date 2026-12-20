@@ -14,6 +14,8 @@ interface CheckResult {
 
 interface DatabaseStatusViewProps {
   cachedCount: number;
+  cachedLabel?: string;
+  loadedLotsCount?: number;
   activeStockDate: string | null;
   cacheUpdatedAt: string | null;
   cacheSource: 'indexeddb' | 'upload' | 'database' | 'none';
@@ -25,6 +27,8 @@ const TABLES_TO_CHECK = ['app_users', 'stock_summary', 'requisitions', 'returns'
 
 export function DatabaseStatusView({
   cachedCount,
+  cachedLabel = 'items',
+  loadedLotsCount,
   activeStockDate,
   cacheUpdatedAt,
   cacheSource,
@@ -224,10 +228,22 @@ export function DatabaseStatusView({
         <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
           <div className="text-[11px] font-medium text-[#64748B]">Browser Dropdown Cache</div>
           <div className="mt-1 font-mono text-base font-semibold text-[#0F172A] tabular-nums">
-            {cachedCount.toLocaleString()} items
+            {cachedCount.toLocaleString()} {cachedLabel}
           </div>
           <div className="mt-0.5 text-[11px] text-[#64748B]">
-            Source: <span className="font-medium text-[#334155]">{cacheSource === 'indexeddb' ? 'Browser IndexedDB' : cacheSource === 'upload' ? 'Recent Upload' : cacheSource === 'database' ? 'Synced from DB' : 'Empty'}</span>
+            Source:{' '}
+            <span className="font-medium text-[#334155]">
+              {cacheSource === 'indexeddb'
+                ? 'Browser IndexedDB'
+                : cacheSource === 'upload'
+                ? 'Recent Upload'
+                : cacheSource === 'database'
+                ? 'Synced from DB'
+                : 'Empty'}
+            </span>
+            {loadedLotsCount !== undefined && loadedLotsCount > 0 && (
+              <span> · {loadedLotsCount.toLocaleString()} lots loaded</span>
+            )}
           </div>
         </div>
 
