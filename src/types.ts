@@ -1,6 +1,24 @@
 export type ModuleKey = 'summary' | 'requisition' | 'approvals' | 'store' | 'admin';
 
-export type UserType = 'Admin' | 'Requester' | 'Approver' | 'Store';
+export type UserType = 'Super Admin' | 'Admin' | 'Requester' | 'Approver' | 'Store';
+
+export function isAdminRole(userType?: UserType): boolean {
+  return userType === 'Admin' || userType === 'Super Admin';
+}
+
+export function isSuperAdminRole(userType?: UserType): boolean {
+  return userType === 'Super Admin';
+}
+
+export function isSuperAdminUser(
+  user?: { user_id?: string | null; user_type?: UserType | null } | null
+): boolean {
+  if (!user) return false;
+  return (
+    user.user_type === 'Super Admin' ||
+    (user.user_id ?? '').trim().toLowerCase() === 'admin'
+  );
+}
 
 export type UserStatus = 'Active' | 'Inactive';
 
@@ -24,7 +42,7 @@ export interface ModuleOption {
 }
 
 export const ALL_MODULES: ModuleOption[] = [
-  { key: 'summary', label: 'Stock Summary', description: 'Daily yarn stock view & Excel/CSV upload' },
+  { key: 'summary', label: 'Stock Summary', description: 'Daily yarn stock view & Admin-only Excel/CSV upload' },
   { key: 'requisition', label: 'Requisition', description: '1. Yarn Requisition & 2. Return Received' },
   { key: 'approvals', label: 'Approvals', description: 'Approve, edit qty, reject & print challans' },
   { key: 'store', label: 'Store Issue', description: 'Issue approved yarn & deduct today’s stock' },
@@ -55,6 +73,7 @@ export interface StockSummaryRow {
   shipment_closed: string;
   issued_qty: number;
   excess_issue: number;
+  return_received_qty?: number;
   stock_qty: number;
   created_at: string;
 }

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Printer, RefreshCw, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { Printer, RefreshCw, AlertCircle, CheckCircle2, Pencil } from 'lucide-react';
 import { StatusText } from './StatusText';
+import { InlineDeleteButton } from './InlineDeleteButton';
+import { SuperAdminEditModal } from './SuperAdminEditModal';
 import {
   EMPTY_REQ_FILTERS,
   RequisitionFilterBar,
@@ -9,7 +11,7 @@ import {
 import { exportRequisitionsToExcel } from '../lib/excelExport';
 import { formatQty } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
-import type { AppUser, RequisitionRow, StockCombination } from '../types';
+import { isSuperAdminUser, type AppUser, type RequisitionRow, type StockCombination } from '../types';
 
 interface ApprovalsViewProps {
   currentUser: AppUser;
@@ -37,6 +39,9 @@ export function ApprovalsView({
   const [busyRowId, setBusyRowId] = useState<number | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [drafts, setDrafts] = useState<Record<number, { qty: string; note: string }>>({});
+  const [editingRow, setEditingRow] = useState<RequisitionRow | null>(null);
+  const [deletingRowId, setDeletingRowId] = useState<number | null>(null);
+  const isSuperAdmin = isSuperAdminUser(currentUser);
 
   const fetchRequisitions = useCallback(async () => {
     setLoading(true);
@@ -222,6 +227,34 @@ export function ApprovalsView({
       setMessage({ type: 'err', text: `[Reject ${row.challan_no}] ${extractSupabaseError(err, `Rejection failed for ${row.challan_no}.`)}` });
     } finally {
       setBusyRowId(null);
+    }
+  }
+
+  async function handleDirectDelete(row: RequisitionRow) {
+    if (!isSuperAdmin) return;
+    setDeletingRowId(row.id);
+    setMessage(null);
+    try {
+      const client = requireSupabase();
+      const { error } = await client.from('requisitions').delete().eq('id', row.id);
+      if (error) throw error;
+
+      await client.from('audit_log').insert({
+        action: 'Requisition Deleted (Super Admin)',
+        actor: currentUser.user_name,
+        reference: row.challan_no,
+        details: `Deleted Row #${row.id} | Order: ${row.allocated_order_wa} | ${row.physical_count} · ${row.physical_lot} | Status: ${row.status} | Req Qty: ${row.required_qty} | Issued Qty: ${row.issued_qty}`,
+      });
+
+      setRows((curr) => curr.filter((item) => item.id !== row.id));
+      if (row.status === 'Pending Approval' || row.status === 'Approved') {
+        onPatchCombination(row, { queuedDelta: -Number(row.required_qty) });
+      }
+      setMessage({ type: 'ok', text: `Deleted requisition ${row.challan_no} (${row.allocated_order_wa}).` });
+    } catch (err) {
+      setMessage({ type: 'err', text: `[Delete ${row.challan_no}] ${extractSupabaseError(err, 'Failed to delete requisition.')}` });
+    } finally {
+      setDeletingRowId(null);
     }
   }
 
@@ -412,6 +445,23 @@ export function ApprovalsView({
                               Reject
                             </button>
                           )}
+                          {isSuperAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setEditingRow(row)}
+                                className="inline-flex items-center gap-1 rounded border border-[#FDE68A] bg-[#FFFBEB] px-2 py-1 text-[11px] font-medium text-[#92400E] hover:bg-[#FEF3C7]"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Edit
+                              </button>
+                              <InlineDeleteButton
+                                busy={deletingRowId === row.id}
+                                onConfirm={() => handleDirectDelete(row)}
+                                title={`Delete ${row.challan_no} (${row.allocated_order_wa})`}
+                              />
+                            </>
+                          )}
                           <button
                             type="button"
                             onClick={() => onPrintChallan(row)}
@@ -430,6 +480,30 @@ export function ApprovalsView({
           </table>
         </div>
       </section>
+
+      {editingRow && isSuperAdmin && (
+        <SuperAdminEditModal
+          target={{ kind: 'requisition', row: editingRow }}
+          currentUser={currentUser}
+          onClose={() => setEditingRow(null)}
+          onSaved={(_kind, updated) => {
+            const r = updated as RequisitionRow;
+            setRows((curr) => curr.map((item) => (item.id === r.id ? r : item)));
+            setMessage({ type: 'ok', text: `Updated requisition ${r.challan_no} (${r.allocated_order_wa}).` });
+          }}
+          onDeleted={(_kind, id) => {
+            const removed = rows.find((item) => item.id === id);
+            setRows((curr) => curr.filter((item) => item.id !== id));
+            if (
+              removed &&
+              (removed.status === 'Pending Approval' || removed.status === 'Approved')
+            ) {
+              onPatchCombination(removed, { queuedDelta: -Number(removed.required_qty) });
+            }
+            setMessage({ type: 'ok', text: `Deleted requisition row #${id}.` });
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -46,12 +46,33 @@ CREATE TABLE IF NOT EXISTS public.app_users (
   designation text DEFAULT '',
   assigned_unit text DEFAULT '',
   password_hash text NOT NULL,
-  user_type text NOT NULL CHECK (user_type IN ('Admin', 'Requester', 'Approver', 'Store')),
+  user_type text NOT NULL CHECK (user_type IN ('Super Admin', 'Admin', 'Requester', 'Approver', 'Store')),
   phone_number text DEFAULT '',
   status text NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Inactive')),
   permissions text[] NOT NULL DEFAULT '{"summary","requisition"}',
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Migration: expand user_type check constraint to support 'Super Admin' & 'Admin' (System Admin)
+DO $$
+DECLARE
+  v_con text;
+BEGIN
+  FOR v_con IN
+    SELECT c.conname
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = 'public.app_users'::regclass
+      AND c.contype = 'c'
+      AND a.attname = 'user_type'
+  LOOP
+    EXECUTE format('ALTER TABLE public.app_users DROP CONSTRAINT %I', v_con);
+  END LOOP;
+
+  ALTER TABLE public.app_users
+    ADD CONSTRAINT app_users_user_type_chk
+    CHECK (user_type IN ('Super Admin', 'Admin', 'Requester', 'Approver', 'Store'));
+END $$;
 
 -- Enforce lowercase normalized user_id via check constraint
 DO $$
@@ -79,9 +100,14 @@ CREATE TABLE IF NOT EXISTS public.stock_summary (
   shipment_closed text DEFAULT '',
   issued_qty numeric(12,2) NOT NULL DEFAULT 0,
   excess_issue numeric(12,2) NOT NULL DEFAULT 0,
+  return_received_qty numeric(12,2) NOT NULL DEFAULT 0,
   stock_qty numeric(12,2) NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Migration: add return_received_qty column on existing databases
+ALTER TABLE public.stock_summary
+  ADD COLUMN IF NOT EXISTS return_received_qty numeric(12,2) NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_stock_summary_upload_date
   ON public.stock_summary (upload_date);
@@ -91,6 +117,9 @@ CREATE INDEX IF NOT EXISTS idx_stock_summary_upload_date_id
 
 CREATE INDEX IF NOT EXISTS idx_stock_summary_date_order
   ON public.stock_summary (upload_date, allocated_order_wa);
+
+CREATE INDEX IF NOT EXISTS idx_stock_summary_date_order_status
+  ON public.stock_summary (upload_date, order_status);
 
 CREATE INDEX IF NOT EXISTS idx_stock_summary_date_order_count_lot
   ON public.stock_summary (upload_date, allocated_order_wa, physical_count, physical_lot);
@@ -229,15 +258,16 @@ INSERT INTO public.app_users (
 ) VALUES (
   'admin',
   'Admin',
-  'System Administrator',
+  'Super Administrator',
   'Head Office',
   '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9',
-  'Admin',
+  'Super Admin',
   '',
   'Active',
   ARRAY['summary','requisition','approvals','store','admin']
 )
-ON CONFLICT (user_id) DO NOTHING;
+ON CONFLICT (user_id) DO UPDATE
+SET user_type = 'Super Admin';
 
 -- =============================================================================
 -- 3. AUTH & LOOKUP RPC FUNCTIONS
@@ -1491,7 +1521,9 @@ BEGIN
 
   IF FOUND THEN
     UPDATE public.stock_summary
-    SET stock_qty = COALESCE(stock_qty, 0) + v_received
+    SET
+      stock_qty = COALESCE(stock_qty, 0) + v_received,
+      return_received_qty = COALESCE(return_received_qty, 0) + v_received
     WHERE id = v_stock.id;
     v_stock_id := v_stock.id;
   ELSE
@@ -1505,6 +1537,7 @@ BEGIN
       shipment_closed,
       issued_qty,
       excess_issue,
+      return_received_qty,
       stock_qty
     ) VALUES (
       v_today,
@@ -1516,6 +1549,7 @@ BEGIN
       '',
       0,
       0,
+      v_received,
       v_received
     )
     RETURNING id INTO v_stock_id;
@@ -2372,8 +2406,79 @@ GRANT EXECUTE ON FUNCTION public.issue_from_store(text, text, numeric, text, big
 GRANT EXECUTE ON FUNCTION public.submit_return(text, text, text, text, text, text, text, numeric, text, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_return_batch(text, text, jsonb, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.confirm_return_received(text, text, numeric, text, bigint) TO anon, authenticated;
+-- 4I. Stock Summary Filtered Subtotals & Distinct Order Statuses (safe for 368k+ rows)
+CREATE OR REPLACE FUNCTION public.get_stock_summary_stats(
+  p_upload_date date DEFAULT NULL,
+  p_include_all_dates boolean DEFAULT false,
+  p_order text DEFAULT NULL,
+  p_count text DEFAULT NULL,
+  p_lot text DEFAULT NULL,
+  p_spinner text DEFAULT NULL,
+  p_order_status text DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+SET statement_timeout = '30s'
+AS $$
+DECLARE
+  v_date date := CASE WHEN p_include_all_dates THEN NULL ELSE COALESCE(p_upload_date, public.get_active_stock_date()) END;
+  v_order text := NULLIF(trim(COALESCE(p_order, '')), '');
+  v_count text := NULLIF(trim(COALESCE(p_count, '')), '');
+  v_lot text := NULLIF(trim(COALESCE(p_lot, '')), '');
+  v_spinner text := NULLIF(trim(COALESCE(p_spinner, '')), '');
+  v_status text := NULLIF(trim(COALESCE(p_order_status, '')), '');
+  v_issued numeric(14,2) := 0;
+  v_excess numeric(14,2) := 0;
+  v_return_rec numeric(14,2) := 0;
+  v_stock numeric(14,2) := 0;
+  v_rows bigint := 0;
+  v_statuses jsonb := '[]'::jsonb;
+BEGIN
+  SELECT
+    COALESCE(SUM(s.issued_qty), 0)::numeric(14,2),
+    COALESCE(SUM(s.excess_issue), 0)::numeric(14,2),
+    COALESCE(SUM(s.return_received_qty), 0)::numeric(14,2),
+    COALESCE(SUM(s.stock_qty), 0)::numeric(14,2),
+    COUNT(*)
+  INTO v_issued, v_excess, v_return_rec, v_stock, v_rows
+  FROM public.stock_summary s
+  WHERE (v_date IS NULL OR s.upload_date = v_date)
+    AND (v_order IS NULL OR s.allocated_order_wa = v_order)
+    AND (v_count IS NULL OR s.physical_count = v_count)
+    AND (v_lot IS NULL OR s.physical_lot = v_lot)
+    AND (v_spinner IS NULL OR s.spinner = v_spinner)
+    AND (
+      v_status IS NULL
+      OR (v_status = '__BLANK__' AND trim(COALESCE(s.order_status, '')) = '')
+      OR (v_status <> '__BLANK__' AND trim(COALESCE(s.order_status, '')) = v_status)
+    );
+
+  SELECT COALESCE(jsonb_agg(t.st ORDER BY lower(t.st)), '[]'::jsonb)
+  INTO v_statuses
+  FROM (
+    SELECT DISTINCT trim(s.order_status) AS st
+    FROM public.stock_summary s
+    WHERE (v_date IS NULL OR s.upload_date = v_date)
+      AND trim(COALESCE(s.order_status, '')) <> ''
+  ) t;
+
+  RETURN jsonb_build_object(
+    'issued_qty', v_issued,
+    'excess_issue', v_excess,
+    'return_received_qty', v_return_rec,
+    'stock_qty', v_stock,
+    'row_count', v_rows,
+    'order_statuses', v_statuses
+  );
+END;
+$$;
+
 GRANT EXECUTE ON FUNCTION public.get_dashboard_stock_stats() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_dashboard_activity(date, text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_stock_summary_stats(date, boolean, text, text, text, text, text) TO anon, authenticated;
 
 -- Row Level Security policies (idempotent — safe to re-run)
 -- Required when RLS is enabled on tables in the Supabase dashboard.

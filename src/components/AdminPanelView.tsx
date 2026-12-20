@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, UserPlus, AlertCircle, CheckCircle2, Pencil } from 'lucide-react';
+import { RefreshCw, UserPlus, AlertCircle, CheckCircle2, Pencil, Trash2 } from 'lucide-react';
 import { StatusText } from './StatusText';
 import { normalizeUserId, sha256Hex } from '../lib/crypto';
 import { formatDateTimeDhaka } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
 import {
   ALL_MODULES,
+  isSuperAdminUser,
   type AppUser,
   type AuditLogRow,
   type ModuleKey,
@@ -46,7 +47,13 @@ const EMPTY_FORM: UserFormState = {
   password: '',
 };
 
-const USER_TYPES: UserType[] = ['Admin', 'Requester', 'Approver', 'Store'];
+const ALL_USER_TYPES: UserType[] = ['Super Admin', 'Admin', 'Requester', 'Approver', 'Store'];
+const SYSTEM_ADMIN_ASSIGNABLE_TYPES: UserType[] = ['Admin', 'Requester', 'Approver', 'Store'];
+
+function formatUserTypeLabel(t: UserType): string {
+  if (t === 'Admin') return 'System Admin';
+  return t;
+}
 
 export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanelViewProps) {
   const [tab, setTab] = useState<AdminTab>('users');
@@ -55,9 +62,13 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState<UserFormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const isEditing = form.id !== null;
+  const isSuperAdmin = isSuperAdminUser(currentUser);
+  const assignableUserTypes = isSuperAdmin ? ALL_USER_TYPES : SYSTEM_ADMIN_ASSIGNABLE_TYPES;
 
   const fetchUsers = useCallback(async () => {
     setLoading(true);
@@ -101,6 +112,10 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
   }, [tab, fetchUsers, fetchAudit]);
 
   function startEdit(u: AppUser) {
+    if (u.user_type === 'Super Admin' && !isSuperAdmin) {
+      setMessage({ type: 'err', text: 'Only a Super Admin can modify another Super Admin account.' });
+      return;
+    }
     setForm({
       id: u.id,
       user_id: u.user_id,
@@ -113,8 +128,42 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
       permissions: Array.isArray(u.permissions) ? [...u.permissions] : ['summary', 'requisition'],
       password: '',
     });
+    setConfirmDeleteId(null);
     setMessage(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  async function handleDeleteUser(u: AppUser) {
+    if (!isSuperAdmin) return;
+    if (u.id === currentUser.id || u.user_id.trim().toLowerCase() === 'admin') {
+      setMessage({ type: 'err', text: 'The root Super Admin account and your own active account cannot be deleted.' });
+      return;
+    }
+    setDeletingId(u.id);
+    setMessage(null);
+    try {
+      const client = requireSupabase();
+      const { error } = await client.from('app_users').delete().eq('id', u.id);
+      if (error) throw error;
+
+      await client.from('audit_log').insert({
+        action: 'User Deleted (Super Admin)',
+        actor: currentUser.user_name,
+        reference: u.user_id,
+        details: `Deleted ${u.user_name} (${u.user_type}, ${u.assigned_unit || 'No unit'})`,
+      });
+
+      if (form.id === u.id) {
+        setForm(EMPTY_FORM);
+      }
+      setConfirmDeleteId(null);
+      setMessage({ type: 'ok', text: `Deleted user account "${u.user_id}".` });
+      await fetchUsers();
+    } catch (err) {
+      setMessage({ type: 'err', text: extractSupabaseError(err, 'Failed to delete user account.') });
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   function resetForm() {
@@ -157,6 +206,10 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
     }
     if (form.permissions.length === 0) {
       setMessage({ type: 'err', text: 'Grant at least one module permission.' });
+      return;
+    }
+    if (form.user_type === 'Super Admin' && !isSuperAdmin) {
+      setMessage({ type: 'err', text: 'Only a Super Admin can assign the Super Admin role.' });
       return;
     }
 
@@ -246,7 +299,7 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#0F172A]">Admin Panel</h1>
           <p className="mt-0.5 text-xs text-[#64748B]">
-            Create and edit user accounts, module permissions, password resets, and review the audit log.
+            System Admin manages users, daily stock uploads, and stock records. Super Admin can also edit or delete any requisition, return, stock, or user entry.
           </p>
         </div>
 
@@ -386,9 +439,9 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
                     onChange={(e) => setForm((p) => ({ ...p, user_type: e.target.value as UserType }))}
                     className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
                   >
-                    {USER_TYPES.map((t) => (
+                    {assignableUserTypes.map((t) => (
                       <option key={t} value={t}>
-                        {t}
+                        {formatUserTypeLabel(t)}
                       </option>
                     ))}
                   </select>
@@ -547,7 +600,17 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
                         <td className="px-4 py-2.5 text-[#334155] whitespace-nowrap">
                           {u.assigned_unit || '—'}
                         </td>
-                        <td className="px-4 py-2.5 text-[#334155] whitespace-nowrap">{u.user_type}</td>
+                        <td
+                          className={`px-4 py-2.5 whitespace-nowrap ${
+                            u.user_type === 'Super Admin'
+                              ? 'font-semibold text-[#B45309]'
+                              : u.user_type === 'Admin'
+                              ? 'font-medium text-[#1E3A5F]'
+                              : 'text-[#334155]'
+                          }`}
+                        >
+                          {formatUserTypeLabel(u.user_type)}
+                        </td>
                         <td className="px-4 py-2.5 font-mono text-[#475569] whitespace-nowrap">
                           {u.phone_number || '—'}
                         </td>
@@ -558,13 +621,51 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
                           <StatusText status={u.status} />
                         </td>
                         <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => startEdit(u)}
-                            className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9]"
-                          >
-                            Edit
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {!(u.user_type === 'Super Admin' && !isSuperAdmin) ? (
+                              <button
+                                type="button"
+                                onClick={() => startEdit(u)}
+                                className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9]"
+                              >
+                                Edit
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-[#94A3B8]">Protected</span>
+                            )}
+                            {isSuperAdmin &&
+                              u.id !== currentUser.id &&
+                              u.user_id.trim().toLowerCase() !== 'admin' &&
+                              (confirmDeleteId === u.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={deletingId === u.id}
+                                    onClick={() => void handleDeleteUser(u)}
+                                    className="rounded bg-[#B91C1C] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#991B1B] disabled:opacity-50"
+                                  >
+                                    {deletingId === u.id ? '...' : 'Confirm'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={deletingId === u.id}
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9]"
+                                  >
+                                    No
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(u.id)}
+                                  className="inline-flex items-center gap-1 rounded border border-[#FECACA] bg-white px-2 py-1 text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEF2F2]"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  Delete
+                                </button>
+                              ))}
+                          </div>
                         </td>
                       </tr>
                     ))

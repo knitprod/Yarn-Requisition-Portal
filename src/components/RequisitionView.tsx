@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Printer, AlertCircle, CheckCircle2, RefreshCw, Plus, Trash2 } from 'lucide-react';
+import { Printer, AlertCircle, CheckCircle2, RefreshCw, Plus, Trash2, Pencil } from 'lucide-react';
 import { DependentYarnFilters } from './DependentYarnFilters';
+import { InlineDeleteButton } from './InlineDeleteButton';
+import { SuperAdminEditModal, type SuperAdminEditTarget } from './SuperAdminEditModal';
 import { StatusText } from './StatusText';
 import {
   EMPTY_REQ_FILTERS,
@@ -11,6 +13,7 @@ import { exportRequisitionsToExcel } from '../lib/excelExport';
 import { formatQty, getDhakaToday } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
 import {
+  isSuperAdminUser,
   MAX_LINES_PER_CHALLAN,
   RETURN_REASONS,
   type AppUser,
@@ -141,6 +144,9 @@ export function RequisitionView({
   const [receivedDrafts, setReceivedDrafts] = useState<Record<number, { qty: string; note: string }>>({});
   const [confirmingReturnId, setConfirmingReturnId] = useState<number | null>(null);
   const [returnActionMsg, setReturnActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [superAdminTarget, setSuperAdminTarget] = useState<SuperAdminEditTarget | null>(null);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const isSuperAdmin = isSuperAdminUser(currentUser);
 
   const fetchRecentRequisitions = useCallback(async () => {
     setLoadingReqs(true);
@@ -701,6 +707,61 @@ export function RequisitionView({
     }
   }
 
+  async function handleDirectDeleteReq(req: RequisitionRow) {
+    if (!isSuperAdmin) return;
+    setDeletingKey(`req-${req.id}`);
+    setReqError(null);
+    try {
+      const client = requireSupabase();
+      const { error } = await client.from('requisitions').delete().eq('id', req.id);
+      if (error) throw error;
+
+      await client.from('audit_log').insert({
+        action: 'Requisition Deleted (Super Admin)',
+        actor: currentUser.user_name,
+        reference: req.challan_no,
+        details: `Deleted Row #${req.id} | Order: ${req.allocated_order_wa} | ${req.physical_count} · ${req.physical_lot} | Status: ${req.status} | Req Qty: ${req.required_qty} | Issued Qty: ${req.issued_qty}`,
+      });
+
+      setRecentReqs((curr) => curr.filter((item) => item.id !== req.id));
+      if (req.status === 'Pending Approval' || req.status === 'Approved') {
+        onPatchCombination(req, { queuedDelta: -Number(req.required_qty) });
+      }
+    } catch (err) {
+      setReqError(`[Delete requisition] ${extractSupabaseError(err, `Failed to delete ${req.challan_no}.`)}`);
+    } finally {
+      setDeletingKey(null);
+    }
+  }
+
+  async function handleDirectDeleteReturn(row: ReturnRow) {
+    if (!isSuperAdmin) return;
+    setDeletingKey(`rtn-${row.id}`);
+    setReturnActionMsg(null);
+    try {
+      const client = requireSupabase();
+      const { error } = await client.from('returns').delete().eq('id', row.id);
+      if (error) throw error;
+
+      await client.from('audit_log').insert({
+        action: 'Return Entry Deleted (Super Admin)',
+        actor: currentUser.user_name,
+        reference: row.return_no,
+        details: `Deleted Row #${row.id} | Order: ${row.allocated_order_wa} | Status: ${row.status} | Return Qty: ${row.return_qty} | Received Qty: ${row.received_qty}`,
+      });
+
+      setReturnRows((curr) => curr.filter((item) => item.id !== row.id));
+      setReturnActionMsg({ type: 'ok', text: `Deleted return entry ${row.return_no} (${row.allocated_order_wa}).` });
+    } catch (err) {
+      setReturnActionMsg({
+        type: 'err',
+        text: `[Delete return] ${extractSupabaseError(err, `Failed to delete ${row.return_no}.`)}`,
+      });
+    } finally {
+      setDeletingKey(null);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1092,14 +1153,33 @@ export function RequisitionView({
                             <StatusText status={req.status} />
                           </td>
                           <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => onPrintChallan(req)}
-                              className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9] active:scale-[0.97]"
-                            >
-                              <Printer className="h-3 w-3" />
-                              Print
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {isSuperAdmin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setSuperAdminTarget({ kind: 'requisition', row: req })}
+                                    className="inline-flex items-center gap-1 rounded border border-[#FDE68A] bg-[#FFFBEB] px-2 py-1 text-[11px] font-medium text-[#92400E] hover:bg-[#FEF3C7]"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                    Edit
+                                  </button>
+                                  <InlineDeleteButton
+                                    busy={deletingKey === `req-${req.id}`}
+                                    onConfirm={() => handleDirectDeleteReq(req)}
+                                    title={`Delete ${req.challan_no} (${req.allocated_order_wa})`}
+                                  />
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onPrintChallan(req)}
+                                className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9] active:scale-[0.97]"
+                              >
+                                <Printer className="h-3 w-3" />
+                                Print
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1417,49 +1497,68 @@ export function RequisitionView({
                             <StatusText status={row.status} />
                           </td>
                           <td className="px-4 py-2.5 whitespace-nowrap">
-                            {row.status === 'Pending Receipt' ? (
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  min="0.01"
-                                  aria-label={`Received qty for ${row.return_no} line ${row.line_no ?? 1}`}
-                                  value={draft.qty}
-                                  onChange={(e) =>
-                                    setReceivedDrafts((prev) => ({
-                                      ...prev,
-                                      [row.id]: { ...draft, qty: e.target.value },
-                                    }))
-                                  }
-                                  className="w-20 rounded border border-[#CBD5E1] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#1E3A5F] focus:outline-none"
-                                />
-                                <input
-                                  type="text"
-                                  placeholder="Note"
-                                  aria-label={`Receipt note for ${row.return_no} line ${row.line_no ?? 1}`}
-                                  value={draft.note}
-                                  onChange={(e) =>
-                                    setReceivedDrafts((prev) => ({
-                                      ...prev,
-                                      [row.id]: { ...draft, note: e.target.value },
-                                    }))
-                                  }
-                                  className="w-24 rounded border border-[#CBD5E1] px-2 py-1 text-xs focus:border-[#1E3A5F] focus:outline-none"
-                                />
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleConfirmReceived(row)}
-                                  className="rounded bg-[#15803D] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap shrink-0"
-                                >
-                                  {isBusy ? 'Saving...' : 'Confirm Received'}
-                                </button>
-                              </div>
-                            ) : (
-                              <span className="text-[11px] text-[#64748B] font-mono tabular-nums">
-                                {formatQty(row.received_qty)} kg · {row.received_by}
-                              </span>
-                            )}
+                            <div className="flex items-center gap-1.5">
+                              {row.status === 'Pending Receipt' ? (
+                                <>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    aria-label={`Received qty for ${row.return_no} line ${row.line_no ?? 1}`}
+                                    value={draft.qty}
+                                    onChange={(e) =>
+                                      setReceivedDrafts((prev) => ({
+                                        ...prev,
+                                        [row.id]: { ...draft, qty: e.target.value },
+                                      }))
+                                    }
+                                    className="w-20 rounded border border-[#CBD5E1] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#1E3A5F] focus:outline-none"
+                                  />
+                                  <input
+                                    type="text"
+                                    placeholder="Note"
+                                    aria-label={`Receipt note for ${row.return_no} line ${row.line_no ?? 1}`}
+                                    value={draft.note}
+                                    onChange={(e) =>
+                                      setReceivedDrafts((prev) => ({
+                                        ...prev,
+                                        [row.id]: { ...draft, note: e.target.value },
+                                      }))
+                                    }
+                                    className="w-24 rounded border border-[#CBD5E1] px-2 py-1 text-xs focus:border-[#1E3A5F] focus:outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleConfirmReceived(row)}
+                                    className="rounded bg-[#15803D] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap shrink-0"
+                                  >
+                                    {isBusy ? 'Saving...' : 'Confirm Received'}
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-[11px] text-[#64748B] font-mono tabular-nums">
+                                  {formatQty(row.received_qty)} kg · {row.received_by}
+                                </span>
+                              )}
+                              {isSuperAdmin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setSuperAdminTarget({ kind: 'return', row })}
+                                    className="inline-flex items-center gap-1 rounded border border-[#FDE68A] bg-[#FFFBEB] px-2 py-1 text-[11px] font-medium text-[#92400E] hover:bg-[#FEF3C7]"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                    Edit
+                                  </button>
+                                  <InlineDeleteButton
+                                    busy={deletingKey === `rtn-${row.id}`}
+                                    onConfirm={() => handleDirectDeleteReturn(row)}
+                                    title={`Delete ${row.return_no} (${row.allocated_order_wa})`}
+                                  />
+                                </>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1470,6 +1569,44 @@ export function RequisitionView({
             </div>
           </section>
         </div>
+      )}
+
+      {superAdminTarget && isSuperAdmin && (
+        <SuperAdminEditModal
+          target={superAdminTarget}
+          currentUser={currentUser}
+          onClose={() => setSuperAdminTarget(null)}
+          onSaved={(kind, updated) => {
+            if (kind === 'requisition') {
+              const r = updated as RequisitionRow;
+              setRecentReqs((curr) => curr.map((item) => (item.id === r.id ? r : item)));
+              setReqSuccess(null);
+              setReqError(null);
+            } else if (kind === 'return') {
+              const r = updated as ReturnRow;
+              setReturnRows((curr) => curr.map((item) => (item.id === r.id ? r : item)));
+              setReturnActionMsg({
+                type: 'ok',
+                text: `Updated return entry ${r.return_no} (${r.allocated_order_wa}).`,
+              });
+            }
+          }}
+          onDeleted={(kind, id) => {
+            if (kind === 'requisition') {
+              const removed = recentReqs.find((item) => item.id === id);
+              setRecentReqs((curr) => curr.filter((item) => item.id !== id));
+              if (
+                removed &&
+                (removed.status === 'Pending Approval' || removed.status === 'Approved')
+              ) {
+                onPatchCombination(removed, { queuedDelta: -Number(removed.required_qty) });
+              }
+            } else if (kind === 'return') {
+              setReturnRows((curr) => curr.filter((item) => item.id !== id));
+              setReturnActionMsg({ type: 'ok', text: `Deleted return entry #${id}.` });
+            }
+          }}
+        />
       )}
     </div>
   );
