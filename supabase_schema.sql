@@ -107,7 +107,8 @@ CREATE INDEX IF NOT EXISTS idx_stock_summary_norm_key
 
 CREATE TABLE IF NOT EXISTS public.requisitions (
   id bigserial PRIMARY KEY,
-  challan_no text NOT NULL UNIQUE,
+  challan_no text NOT NULL,
+  line_no integer NOT NULL DEFAULT 1,
   created_date date NOT NULL DEFAULT public.dhaka_today(),
   requester_name text NOT NULL,
   assigned_unit text DEFAULT '',
@@ -127,6 +128,27 @@ CREATE TABLE IF NOT EXISTS public.requisitions (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Migration: allow multiple order lines (max 10) per single challan_no on existing DBs
+DO $$
+DECLARE
+  v_con text;
+BEGIN
+  ALTER TABLE public.requisitions
+    ADD COLUMN IF NOT EXISTS line_no integer NOT NULL DEFAULT 1;
+
+  FOR v_con IN
+    SELECT c.conname
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = 'public.requisitions'::regclass
+      AND c.contype = 'u'
+      AND a.attname = 'challan_no'
+  LOOP
+    EXECUTE format('ALTER TABLE public.requisitions DROP CONSTRAINT %I', v_con);
+  END LOOP;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_requisitions_challan_no ON public.requisitions (challan_no);
 CREATE INDEX IF NOT EXISTS idx_requisitions_status ON public.requisitions (status);
 CREATE INDEX IF NOT EXISTS idx_requisitions_created_date ON public.requisitions (created_date DESC);
 CREATE INDEX IF NOT EXISTS idx_requisitions_stock_key
@@ -134,7 +156,8 @@ CREATE INDEX IF NOT EXISTS idx_requisitions_stock_key
 
 CREATE TABLE IF NOT EXISTS public.returns (
   id bigserial PRIMARY KEY,
-  return_no text NOT NULL UNIQUE,
+  return_no text NOT NULL,
+  line_no integer NOT NULL DEFAULT 1,
   return_date date NOT NULL DEFAULT public.dhaka_today(),
   returned_by text NOT NULL,
   assigned_unit text DEFAULT '',
@@ -154,6 +177,27 @@ CREATE TABLE IF NOT EXISTS public.returns (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Migration: allow multiple order lines (max 10) per single return_no on existing DBs
+DO $$
+DECLARE
+  v_con text;
+BEGIN
+  ALTER TABLE public.returns
+    ADD COLUMN IF NOT EXISTS line_no integer NOT NULL DEFAULT 1;
+
+  FOR v_con IN
+    SELECT c.conname
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = 'public.returns'::regclass
+      AND c.contype = 'u'
+      AND a.attname = 'return_no'
+  LOOP
+    EXECUTE format('ALTER TABLE public.returns DROP CONSTRAINT %I', v_con);
+  END LOOP;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_returns_return_no ON public.returns (return_no);
 CREATE INDEX IF NOT EXISTS idx_returns_status ON public.returns (status);
 CREATE INDEX IF NOT EXISTS idx_returns_return_date ON public.returns (return_date DESC);
 
@@ -940,11 +984,13 @@ END;
 $$;
 
 -- 4B. Approve Requisition (allows editing required_qty, re-validates against other queued)
+DROP FUNCTION IF EXISTS public.approve_requisition(text, text, numeric, text);
 CREATE OR REPLACE FUNCTION public.approve_requisition(
   p_challan_no text,
   p_approver_name text,
   p_new_qty numeric DEFAULT NULL,
-  p_note text DEFAULT ''
+  p_note text DEFAULT '',
+  p_id bigint DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -964,10 +1010,19 @@ DECLARE
   v_combined_notes text;
   v_updated public.requisitions%ROWTYPE;
 BEGIN
-  SELECT * INTO v_req
-  FROM public.requisitions
-  WHERE challan_no = trim(p_challan_no)
-  FOR UPDATE;
+  IF p_id IS NOT NULL THEN
+    SELECT * INTO v_req
+    FROM public.requisitions
+    WHERE id = p_id
+    FOR UPDATE;
+  ELSE
+    SELECT * INTO v_req
+    FROM public.requisitions
+    WHERE challan_no = trim(p_challan_no)
+    ORDER BY line_no ASC, id ASC
+    LIMIT 1
+    FOR UPDATE;
+  END IF;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Requisition % not found.', p_challan_no;
@@ -1071,10 +1126,12 @@ END;
 $$;
 
 -- 4C. Reject Requisition (atomic helper)
+DROP FUNCTION IF EXISTS public.reject_requisition(text, text, text);
 CREATE OR REPLACE FUNCTION public.reject_requisition(
   p_challan_no text,
   p_approver_name text,
-  p_note text DEFAULT ''
+  p_note text DEFAULT '',
+  p_id bigint DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1088,10 +1145,19 @@ DECLARE
   v_combined_notes text;
   v_updated public.requisitions%ROWTYPE;
 BEGIN
-  SELECT * INTO v_req
-  FROM public.requisitions
-  WHERE challan_no = trim(p_challan_no)
-  FOR UPDATE;
+  IF p_id IS NOT NULL THEN
+    SELECT * INTO v_req
+    FROM public.requisitions
+    WHERE id = p_id
+    FOR UPDATE;
+  ELSE
+    SELECT * INTO v_req
+    FROM public.requisitions
+    WHERE challan_no = trim(p_challan_no)
+    ORDER BY line_no ASC, id ASC
+    LIMIT 1
+    FOR UPDATE;
+  END IF;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Requisition % not found.', p_challan_no;
@@ -1132,11 +1198,13 @@ END;
 $$;
 
 -- 4D. Issue From Store (deducts from TODAY's stock_summary row, tracks excess_issue)
+DROP FUNCTION IF EXISTS public.issue_from_store(text, text, numeric, text);
 CREATE OR REPLACE FUNCTION public.issue_from_store(
   p_challan_no text,
   p_store_user text,
   p_issued_qty numeric,
-  p_note text DEFAULT ''
+  p_note text DEFAULT '',
+  p_id bigint DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1158,10 +1226,19 @@ BEGIN
     RAISE EXCEPTION 'Issued Qty must be greater than 0.';
   END IF;
 
-  SELECT * INTO v_req
-  FROM public.requisitions
-  WHERE challan_no = trim(p_challan_no)
-  FOR UPDATE;
+  IF p_id IS NOT NULL THEN
+    SELECT * INTO v_req
+    FROM public.requisitions
+    WHERE id = p_id
+    FOR UPDATE;
+  ELSE
+    SELECT * INTO v_req
+    FROM public.requisitions
+    WHERE challan_no = trim(p_challan_no)
+    ORDER BY line_no ASC, id ASC
+    LIMIT 1
+    FOR UPDATE;
+  END IF;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Requisition % not found.', p_challan_no;
@@ -1342,11 +1419,13 @@ END;
 $$;
 
 -- 4F. Confirm Return Received (adds received_qty back to TODAY's stock_summary row)
+DROP FUNCTION IF EXISTS public.confirm_return_received(text, text, numeric, text);
 CREATE OR REPLACE FUNCTION public.confirm_return_received(
   p_return_no text,
   p_receiver_name text,
   p_received_qty numeric,
-  p_note text DEFAULT ''
+  p_note text DEFAULT '',
+  p_id bigint DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1369,10 +1448,19 @@ BEGIN
     RAISE EXCEPTION 'Received Qty must be greater than 0.';
   END IF;
 
-  SELECT * INTO v_rtn
-  FROM public.returns
-  WHERE return_no = trim(p_return_no)
-  FOR UPDATE;
+  IF p_id IS NOT NULL THEN
+    SELECT * INTO v_rtn
+    FROM public.returns
+    WHERE id = p_id
+    FOR UPDATE;
+  ELSE
+    SELECT * INTO v_rtn
+    FROM public.returns
+    WHERE return_no = trim(p_return_no)
+    ORDER BY line_no ASC, id ASC
+    LIMIT 1
+    FOR UPDATE;
+  END IF;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Return entry % not found.', p_return_no;
@@ -1469,6 +1557,345 @@ BEGIN
     'stock_summary_id', v_stock_id,
     'stock_date', v_today,
     'created_new_stock_row', v_created_new
+  );
+END;
+$$;
+
+-- 4F-2. Batch Submit Requisition (1 to 10 order lines under ONE single Challan Number, atomic transaction)
+CREATE OR REPLACE FUNCTION public.submit_requisition_batch(
+  p_requester_name text,
+  p_assigned_unit text,
+  p_items jsonb,
+  p_notes text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+SET statement_timeout = '30s'
+AS $$
+DECLARE
+  v_today date := public.dhaka_today();
+  v_active_date date;
+  v_item_count integer := 0;
+  v_prefix text;
+  v_seq integer;
+  v_challan_no text;
+  v_item jsonb;
+  v_line_no integer := 0;
+  v_order text;
+  v_fabric text;
+  v_count text;
+  v_lot text;
+  v_spinner text;
+  v_qty numeric(12,2);
+  v_line_note text;
+  v_combined_note text;
+  v_header_note text := trim(COALESCE(p_notes, ''));
+  v_stock_qty numeric(12,2);
+  v_queued_qty numeric(12,2);
+  v_max_qty numeric(12,2);
+  v_row_count integer;
+  v_total_qty numeric(14,2) := 0;
+  v_inserted public.requisitions%ROWTYPE;
+  v_created jsonb := '[]'::jsonb;
+BEGIN
+  IF p_items IS NULL OR jsonb_typeof(p_items) <> 'array' THEN
+    RAISE EXCEPTION 'Requisition items must be a JSON array.';
+  END IF;
+
+  v_item_count := jsonb_array_length(p_items);
+  IF v_item_count < 1 THEN
+    RAISE EXCEPTION 'Add at least 1 order line to submit a challan.';
+  END IF;
+  IF v_item_count > 10 THEN
+    RAISE EXCEPTION 'Maximum 10 orders allowed per single Challan Number (received %).', v_item_count;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM public.stock_summary WHERE upload_date = v_today) THEN
+    v_active_date := v_today;
+  ELSE
+    SELECT max(upload_date) INTO v_active_date FROM public.stock_summary;
+  END IF;
+
+  IF v_active_date IS NULL THEN
+    RAISE EXCEPTION 'No stock summary data found. Please upload daily yarn stock first.';
+  END IF;
+
+  -- Serialize challan number generation once for all lines in this batch
+  PERFORM pg_advisory_xact_lock(hashtext('yr_chl_seq_' || to_char(v_today, 'YYYYMMDD')));
+
+  v_prefix := 'CHL-' || to_char(v_today, 'YYYYMMDD') || '-';
+  SELECT COALESCE(MAX(NULLIF(regexp_replace(challan_no, '^' || v_prefix, ''), '')::integer), 0) + 1
+    INTO v_seq
+  FROM public.requisitions
+  WHERE challan_no LIKE v_prefix || '%';
+
+  v_challan_no := v_prefix || lpad(v_seq::text, 3, '0');
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
+  LOOP
+    v_line_no := v_line_no + 1;
+    v_order := trim(COALESCE(v_item->>'allocated_order_wa', ''));
+    v_fabric := trim(COALESCE(v_item->>'fabric_type', ''));
+    v_count := trim(COALESCE(v_item->>'physical_count', ''));
+    v_lot := trim(COALESCE(v_item->>'physical_lot', ''));
+    v_spinner := trim(COALESCE(v_item->>'spinner', ''));
+    v_qty := round(COALESCE(NULLIF(v_item->>'required_qty', ''), '0')::numeric, 2);
+    v_line_note := trim(COALESCE(v_item->>'notes', ''));
+
+    IF v_order = '' OR v_count = '' OR v_lot = '' OR v_spinner = '' THEN
+      RAISE EXCEPTION 'Line %: Order Number, Yarn Count, Yarn Lot, and Spinner are required.', v_line_no;
+    END IF;
+    IF v_fabric = '' THEN
+      RAISE EXCEPTION 'Line %: Fabric Type is required.', v_line_no;
+    END IF;
+    IF v_qty <= 0 THEN
+      RAISE EXCEPTION 'Line %: Required Qty must be greater than 0.', v_line_no;
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(
+      hashtext('yr_stock_' || lower(v_order) || '|' || lower(v_count) || '|' || lower(v_lot) || '|' || lower(v_spinner))
+    );
+
+    PERFORM 1
+    FROM public.stock_summary
+    WHERE upload_date = v_active_date
+      AND lower(trim(allocated_order_wa)) = lower(v_order)
+      AND lower(trim(COALESCE(physical_count, ''))) = lower(v_count)
+      AND lower(trim(COALESCE(physical_lot, ''))) = lower(v_lot)
+      AND lower(trim(COALESCE(spinner, ''))) = lower(v_spinner)
+    FOR UPDATE;
+
+    SELECT COUNT(*), COALESCE(SUM(stock_qty), 0)::numeric(12,2)
+      INTO v_row_count, v_stock_qty
+    FROM public.stock_summary
+    WHERE upload_date = v_active_date
+      AND lower(trim(allocated_order_wa)) = lower(v_order)
+      AND lower(trim(COALESCE(physical_count, ''))) = lower(v_count)
+      AND lower(trim(COALESCE(physical_lot, ''))) = lower(v_lot)
+      AND lower(trim(COALESCE(spinner, ''))) = lower(v_spinner);
+
+    IF v_row_count = 0 THEN
+      RAISE EXCEPTION 'Line %: Selected yarn lot (% / % / % / %) not found on active stock date (%).',
+        v_line_no, v_order, v_count, v_lot, v_spinner, v_active_date;
+    END IF;
+
+    -- Includes earlier lines already inserted inside this same transaction!
+    SELECT COALESCE(SUM(required_qty), 0)::numeric(12,2)
+      INTO v_queued_qty
+    FROM public.requisitions
+    WHERE status IN ('Pending Approval', 'Approved')
+      AND lower(trim(allocated_order_wa)) = lower(v_order)
+      AND lower(trim(COALESCE(physical_count, ''))) = lower(v_count)
+      AND lower(trim(COALESCE(physical_lot, ''))) = lower(v_lot)
+      AND lower(trim(COALESCE(spinner, ''))) = lower(v_spinner);
+
+    v_max_qty := GREATEST(v_stock_qty - v_queued_qty, 0);
+
+    IF v_qty > v_max_qty THEN
+      RAISE EXCEPTION 'Line % (%): Required Qty (%) exceeds available Max Qty (%). Stock: %, Queued: %.',
+        v_line_no, v_order, v_qty, v_max_qty, v_stock_qty, v_queued_qty;
+    END IF;
+
+    v_combined_note := CASE
+      WHEN v_header_note <> '' AND v_line_note <> '' THEN v_header_note || ' | ' || v_line_note
+      WHEN v_line_note <> '' THEN v_line_note
+      ELSE v_header_note
+    END;
+
+    INSERT INTO public.requisitions (
+      challan_no,
+      line_no,
+      created_date,
+      requester_name,
+      assigned_unit,
+      allocated_order_wa,
+      fabric_type,
+      physical_count,
+      physical_lot,
+      spinner,
+      required_qty,
+      issued_qty,
+      status,
+      notes
+    ) VALUES (
+      v_challan_no,
+      v_line_no,
+      v_today,
+      trim(COALESCE(p_requester_name, 'Unknown')),
+      trim(COALESCE(p_assigned_unit, '')),
+      v_order,
+      v_fabric,
+      v_count,
+      v_lot,
+      v_spinner,
+      v_qty,
+      0,
+      'Pending Approval',
+      v_combined_note
+    )
+    RETURNING * INTO v_inserted;
+
+    v_total_qty := v_total_qty + v_qty;
+    v_created := v_created || jsonb_build_array(to_jsonb(v_inserted));
+  END LOOP;
+
+  INSERT INTO public.audit_log (action, actor, reference, details)
+  VALUES (
+    'Requisition Submitted',
+    trim(COALESCE(p_requester_name, 'Unknown')),
+    v_challan_no,
+    format('Batch challan with %s order line(s) | Total Qty: %s kg', v_line_no, v_total_qty)
+  );
+
+  RETURN jsonb_build_object(
+    'challan_no', v_challan_no,
+    'active_stock_date', v_active_date,
+    'count', v_line_no,
+    'total_qty', v_total_qty,
+    'requisitions', v_created
+  );
+END;
+$$;
+
+-- 4F-3. Batch Submit Return (1 to 10 order lines under ONE single Return Number, atomic transaction)
+CREATE OR REPLACE FUNCTION public.submit_return_batch(
+  p_returned_by text,
+  p_assigned_unit text,
+  p_items jsonb,
+  p_notes text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+SET statement_timeout = '30s'
+AS $$
+DECLARE
+  v_today date := public.dhaka_today();
+  v_item_count integer := 0;
+  v_prefix text;
+  v_seq integer;
+  v_return_no text;
+  v_item jsonb;
+  v_line_no integer := 0;
+  v_order text;
+  v_fabric text;
+  v_count text;
+  v_lot text;
+  v_spinner text;
+  v_qty numeric(12,2);
+  v_reason text;
+  v_line_note text;
+  v_header_note text := trim(COALESCE(p_notes, ''));
+  v_combined_note text;
+  v_total_qty numeric(14,2) := 0;
+  v_inserted public.returns%ROWTYPE;
+  v_created jsonb := '[]'::jsonb;
+BEGIN
+  IF p_items IS NULL OR jsonb_typeof(p_items) <> 'array' THEN
+    RAISE EXCEPTION 'Return items must be a JSON array.';
+  END IF;
+
+  v_item_count := jsonb_array_length(p_items);
+  IF v_item_count < 1 THEN
+    RAISE EXCEPTION 'Add at least 1 order line to submit a return entry.';
+  END IF;
+  IF v_item_count > 10 THEN
+    RAISE EXCEPTION 'Maximum 10 orders allowed per single Return Challan Number (received %).', v_item_count;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('yr_rtn_seq_' || to_char(v_today, 'YYYYMMDD')));
+
+  v_prefix := 'RTN-' || to_char(v_today, 'YYYYMMDD') || '-';
+  SELECT COALESCE(MAX(NULLIF(regexp_replace(return_no, '^' || v_prefix, ''), '')::integer), 0) + 1
+    INTO v_seq
+  FROM public.returns
+  WHERE return_no LIKE v_prefix || '%';
+
+  v_return_no := v_prefix || lpad(v_seq::text, 3, '0');
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
+  LOOP
+    v_line_no := v_line_no + 1;
+    v_order := trim(COALESCE(v_item->>'allocated_order_wa', ''));
+    v_fabric := trim(COALESCE(v_item->>'fabric_type', ''));
+    v_count := trim(COALESCE(v_item->>'physical_count', ''));
+    v_lot := trim(COALESCE(v_item->>'physical_lot', ''));
+    v_spinner := trim(COALESCE(v_item->>'spinner', ''));
+    v_qty := round(COALESCE(NULLIF(v_item->>'return_qty', ''), '0')::numeric, 2);
+    v_reason := trim(COALESCE(v_item->>'reason', 'Excess Yarn Return'));
+    v_line_note := trim(COALESCE(v_item->>'notes', ''));
+
+    IF v_order = '' OR v_count = '' OR v_lot = '' OR v_spinner = '' THEN
+      RAISE EXCEPTION 'Line %: Order Number, Yarn Count, Yarn Lot, and Spinner are required.', v_line_no;
+    END IF;
+    IF v_fabric = '' THEN
+      RAISE EXCEPTION 'Line %: Fabric Type is required.', v_line_no;
+    END IF;
+    IF v_qty <= 0 THEN
+      RAISE EXCEPTION 'Line %: Return Qty must be greater than 0.', v_line_no;
+    END IF;
+
+    v_combined_note := CASE
+      WHEN v_header_note <> '' AND v_line_note <> '' THEN v_header_note || ' | ' || v_line_note
+      WHEN v_line_note <> '' THEN v_line_note
+      ELSE v_header_note
+    END;
+
+    INSERT INTO public.returns (
+      return_no,
+      line_no,
+      return_date,
+      returned_by,
+      assigned_unit,
+      allocated_order_wa,
+      fabric_type,
+      physical_count,
+      physical_lot,
+      spinner,
+      return_qty,
+      received_qty,
+      reason,
+      status,
+      notes
+    ) VALUES (
+      v_return_no,
+      v_line_no,
+      v_today,
+      trim(COALESCE(p_returned_by, 'Unknown')),
+      trim(COALESCE(p_assigned_unit, '')),
+      v_order,
+      v_fabric,
+      v_count,
+      v_lot,
+      v_spinner,
+      v_qty,
+      0,
+      v_reason,
+      'Pending Receipt',
+      v_combined_note
+    )
+    RETURNING * INTO v_inserted;
+
+    v_total_qty := v_total_qty + v_qty;
+    v_created := v_created || jsonb_build_array(to_jsonb(v_inserted));
+  END LOOP;
+
+  INSERT INTO public.audit_log (action, actor, reference, details)
+  VALUES (
+    'Return Logged',
+    trim(COALESCE(p_returned_by, 'Unknown')),
+    v_return_no,
+    format('Batch return with %s order line(s) | Total Qty: %s kg', v_line_no, v_total_qty)
+  );
+
+  RETURN jsonb_build_object(
+    'return_no', v_return_no,
+    'count', v_line_no,
+    'total_qty', v_total_qty,
+    'return_entries', v_created
   );
 END;
 $$;
@@ -1938,11 +2365,13 @@ GRANT EXECUTE ON FUNCTION public.get_stock_combinations_json(boolean) TO anon, a
 GRANT EXECUTE ON FUNCTION public.get_stock_distinct_orders_json(boolean) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_stock_combinations_for_order(text, boolean) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_requisition(text, text, text, text, text, text, text, numeric, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.approve_requisition(text, text, numeric, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.reject_requisition(text, text, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.issue_from_store(text, text, numeric, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_requisition_batch(text, text, jsonb, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.approve_requisition(text, text, numeric, text, bigint) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reject_requisition(text, text, text, bigint) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.issue_from_store(text, text, numeric, text, bigint) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_return(text, text, text, text, text, text, text, numeric, text, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.confirm_return_received(text, text, numeric, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_return_batch(text, text, jsonb, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.confirm_return_received(text, text, numeric, text, bigint) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_dashboard_stock_stats() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_dashboard_activity(date, text, text) TO anon, authenticated;
 

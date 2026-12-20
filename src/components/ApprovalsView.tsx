@@ -34,9 +34,9 @@ export function ApprovalsView({
   });
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
-  const [busyChallan, setBusyChallan] = useState<string | null>(null);
+  const [busyRowId, setBusyRowId] = useState<number | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, { qty: string; note: string }>>({});
+  const [drafts, setDrafts] = useState<Record<number, { qty: string; note: string }>>({});
 
   const fetchRequisitions = useCallback(async () => {
     setLoading(true);
@@ -54,8 +54,8 @@ export function ApprovalsView({
       setDrafts((prev) => {
         const next = { ...prev };
         for (const r of list) {
-          if (!next[r.challan_no]) {
-            next[r.challan_no] = { qty: String(r.required_qty), note: '' };
+          if (!next[r.id]) {
+            next[r.id] = { qty: String(r.required_qty), note: '' };
           }
         }
         return next;
@@ -74,6 +74,14 @@ export function ApprovalsView({
   const counts = useMemo(() => {
     const map = { All: rows.length, 'Pending Approval': 0, Approved: 0, Issued: 0, Rejected: 0 };
     for (const r of rows) map[r.status] = (map[r.status] ?? 0) + 1;
+    return map;
+  }, [rows]);
+
+  const challanTotals = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of rows) {
+      map.set(r.challan_no, (map.get(r.challan_no) ?? 0) + 1);
+    }
     return map;
   }, [rows]);
 
@@ -127,22 +135,21 @@ export function ApprovalsView({
   }
 
   async function handleApprove(row: RequisitionRow) {
-    const draft = drafts[row.challan_no] ?? { qty: String(row.required_qty), note: '' };
+    const draft = drafts[row.id] ?? { qty: String(row.required_qty), note: '' };
     const newQty = Number.parseFloat(draft.qty);
     if (!Number.isFinite(newQty) || newQty <= 0) {
-      setMessage({ type: 'err', text: `Enter a valid Required Qty greater than 0 for ${row.challan_no}.` });
+      setMessage({ type: 'err', text: `Enter a valid Required Qty greater than 0 for ${row.challan_no} (${row.allocated_order_wa}).` });
       return;
     }
 
     const prevRows = rows;
     const qtyDelta = Math.round((newQty - Number(row.required_qty)) * 100) / 100;
 
-    // Optimistic UI update for instant button response while DB commits atomically
-    setBusyChallan(row.challan_no);
-    setMessage({ type: 'ok', text: `${row.challan_no} approved at ${formatQty(newQty)} kg (syncing DB...).` });
+    setBusyRowId(row.id);
+    setMessage({ type: 'ok', text: `${row.challan_no} (${row.allocated_order_wa}) approved at ${formatQty(newQty)} kg (syncing DB...).` });
     setRows((curr) =>
       curr.map((r) =>
-        r.challan_no === row.challan_no
+        r.id === row.id
           ? {
               ...r,
               required_qty: newQty,
@@ -168,30 +175,30 @@ export function ApprovalsView({
         p_approver_name: currentUser.user_name,
         p_new_qty: newQty,
         p_note: draft.note.trim(),
+        p_id: row.id,
       });
       if (error) throw error;
 
-      setMessage({ type: 'ok', text: `${row.challan_no} approved at ${formatQty(newQty)} kg.` });
+      setMessage({ type: 'ok', text: `${row.challan_no} (${row.allocated_order_wa}) approved at ${formatQty(newQty)} kg.` });
     } catch (err) {
-      // Roll back optimistic change if DB rejected the update
       setRows(prevRows);
       if (qtyDelta !== 0) onPatchCombination(row, { queuedDelta: -qtyDelta });
       setMessage({ type: 'err', text: `[Approve ${row.challan_no}] ${extractSupabaseError(err, `Approval failed for ${row.challan_no}.`)}` });
     } finally {
-      setBusyChallan(null);
+      setBusyRowId(null);
     }
   }
 
   async function handleReject(row: RequisitionRow) {
-    const draft = drafts[row.challan_no] ?? { qty: String(row.required_qty), note: '' };
+    const draft = drafts[row.id] ?? { qty: String(row.required_qty), note: '' };
     const prevRows = rows;
     const freedQty = Number(row.required_qty);
 
-    setBusyChallan(row.challan_no);
-    setMessage({ type: 'ok', text: `${row.challan_no} rejected (syncing DB...).` });
+    setBusyRowId(row.id);
+    setMessage({ type: 'ok', text: `${row.challan_no} (${row.allocated_order_wa}) rejected (syncing DB...).` });
     setRows((curr) =>
       curr.map((r) =>
-        r.challan_no === row.challan_no
+        r.id === row.id
           ? { ...r, status: 'Rejected', approved_by: currentUser.user_name }
           : r
       )
@@ -204,16 +211,17 @@ export function ApprovalsView({
         p_challan_no: row.challan_no,
         p_approver_name: currentUser.user_name,
         p_note: draft.note.trim(),
+        p_id: row.id,
       });
       if (error) throw error;
 
-      setMessage({ type: 'ok', text: `${row.challan_no} rejected.` });
+      setMessage({ type: 'ok', text: `${row.challan_no} (${row.allocated_order_wa}) rejected.` });
     } catch (err) {
       setRows(prevRows);
       onPatchCombination(row, { queuedDelta: freedQty });
       setMessage({ type: 'err', text: `[Reject ${row.challan_no}] ${extractSupabaseError(err, `Rejection failed for ${row.challan_no}.`)}` });
     } finally {
-      setBusyChallan(null);
+      setBusyRowId(null);
     }
   }
 
@@ -306,15 +314,21 @@ export function ApprovalsView({
                 </tr>
               ) : (
                 filteredRows.map((row) => {
-                  const draft = drafts[row.challan_no] ?? { qty: String(row.required_qty), note: '' };
-                  const isBusy = busyChallan === row.challan_no;
+                  const draft = drafts[row.id] ?? { qty: String(row.required_qty), note: '' };
+                  const isBusy = busyRowId === row.id;
                   const canApprove = row.status === 'Pending Approval';
                   const canReject = row.status === 'Pending Approval' || row.status === 'Approved';
+                  const totalLines = challanTotals.get(row.challan_no) ?? 1;
 
                   return (
                     <tr key={row.id} className="hover:bg-[#F8FAFC] align-middle">
                       <td className="px-4 py-2.5 font-mono font-medium text-[#0F172A] whitespace-nowrap">
-                        {row.challan_no}
+                        <div>{row.challan_no}</div>
+                        {totalLines > 1 && (
+                          <div className="text-[10px] font-normal text-[#64748B] tabular-nums">
+                            Line {row.line_no ?? 1}/{totalLines}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 font-mono text-[#475569] tabular-nums whitespace-nowrap">
                         {row.created_date}
@@ -339,12 +353,12 @@ export function ApprovalsView({
                             type="number"
                             step="0.01"
                             min="0.01"
-                            aria-label={`Edit required qty for ${row.challan_no}`}
+                            aria-label={`Edit required qty for ${row.challan_no} line ${row.line_no ?? 1}`}
                             value={draft.qty}
                             onChange={(e) =>
                               setDrafts((prev) => ({
                                 ...prev,
-                                [row.challan_no]: { ...draft, qty: e.target.value },
+                                [row.id]: { ...draft, qty: e.target.value },
                               }))
                             }
                             className="w-24 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-right font-mono text-xs font-medium text-[#0F172A] tabular-nums focus:border-[#1E3A5F] focus:outline-none"
@@ -367,12 +381,12 @@ export function ApprovalsView({
                             <input
                               type="text"
                               placeholder="Note"
-                              aria-label={`Approver note for ${row.challan_no}`}
+                              aria-label={`Approver note for ${row.challan_no} line ${row.line_no ?? 1}`}
                               value={draft.note}
                               onChange={(e) =>
                                 setDrafts((prev) => ({
                                   ...prev,
-                                  [row.challan_no]: { ...draft, note: e.target.value },
+                                  [row.id]: { ...draft, note: e.target.value },
                                 }))
                               }
                               className="w-24 rounded border border-[#CBD5E1] px-2 py-1 text-xs focus:border-[#1E3A5F] focus:outline-none"

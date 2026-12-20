@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Printer, AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Printer, AlertCircle, CheckCircle2, RefreshCw, Plus, Trash2 } from 'lucide-react';
 import { DependentYarnFilters } from './DependentYarnFilters';
 import { StatusText } from './StatusText';
 import {
@@ -11,6 +11,7 @@ import { exportRequisitionsToExcel } from '../lib/excelExport';
 import { formatQty, getDhakaToday } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
 import {
+  MAX_LINES_PER_CHALLAN,
   RETURN_REASONS,
   type AppUser,
   type RequisitionRow,
@@ -39,6 +40,60 @@ interface RequisitionViewProps {
 
 type SubTab = 'requisition' | 'return';
 
+interface RequisitionDraftLine {
+  uid: number;
+  filters: YarnFilterSelection;
+  fabricType: string;
+  requiredQty: string;
+  note: string;
+}
+
+interface ReturnDraftLine {
+  uid: number;
+  filters: YarnFilterSelection;
+  fabricType: string;
+  reason: ReturnReason;
+  returnQty: string;
+  note: string;
+}
+
+function emptyFilters(): YarnFilterSelection {
+  return {
+    allocated_order_wa: '',
+    physical_count: '',
+    physical_lot: '',
+    spinner: '',
+  };
+}
+
+function makeReqLine(uid: number): RequisitionDraftLine {
+  return { uid, filters: emptyFilters(), fabricType: '', requiredQty: '', note: '' };
+}
+
+function makeRtnLine(uid: number): ReturnDraftLine {
+  return { uid, filters: emptyFilters(), fabricType: '', reason: 'Excess Yarn Return', returnQty: '', note: '' };
+}
+
+function comboKey(f: YarnFilterSelection): string {
+  return [
+    f.allocated_order_wa.trim().toLowerCase(),
+    f.physical_count.trim().toLowerCase(),
+    f.physical_lot.trim().toLowerCase(),
+    f.spinner.trim().toLowerCase(),
+  ].join('|');
+}
+
+function isMissingFunctionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  return (
+    e.code === 'PGRST202' ||
+    e.code === '42883' ||
+    /could not find the function/i.test(e.message ?? '') ||
+    /function .* does not exist/i.test(e.message ?? '')
+  );
+}
+
 export function RequisitionView({
   currentUser,
   combinations,
@@ -54,45 +109,37 @@ export function RequisitionView({
 }: RequisitionViewProps) {
   const [subTab, setSubTab] = useState<SubTab>('requisition');
   const [refreshingStock, setRefreshingStock] = useState(false);
+  const nextUidRef = useRef(2);
 
-  // Option 1: Yarn Requisition state
-  const [reqFilters, setReqFilters] = useState<YarnFilterSelection>({
-    allocated_order_wa: '',
-    physical_count: '',
-    physical_lot: '',
-    spinner: '',
-  });
-  const [fabricType, setFabricType] = useState('');
-  const [requiredQty, setRequiredQty] = useState('');
-  const [reqNotes, setReqNotes] = useState('');
+  const allocUid = () => {
+    const id = nextUidRef.current;
+    nextUidRef.current += 1;
+    return id;
+  };
+
+  // Option 1: Multi-order Yarn Requisition state (1..10 lines under one Challan Number)
+  const [reqLines, setReqLines] = useState<RequisitionDraftLine[]>(() => [makeReqLine(1)]);
+  const [reqHeaderNotes, setReqHeaderNotes] = useState('');
   const [submittingReq, setSubmittingReq] = useState(false);
   const [reqError, setReqError] = useState<string | null>(null);
-  const [reqSuccess, setReqSuccess] = useState<RequisitionRow | null>(null);
+  const [reqSuccess, setReqSuccess] = useState<{ challanNo: string; count: number; totalQty: number; firstRow: RequisitionRow } | null>(null);
   const [recentReqs, setRecentReqs] = useState<RequisitionRow[]>([]);
   const [loadingReqs, setLoadingReqs] = useState(false);
   const [reqTableFilters, setReqTableFilters] = useState<RequisitionFilterState>(EMPTY_REQ_FILTERS);
   const [exportingReqs, setExportingReqs] = useState(false);
 
-  // Option 2: Return Received state
-  const [rtnFilters, setRtnFilters] = useState<YarnFilterSelection>({
-    allocated_order_wa: '',
-    physical_count: '',
-    physical_lot: '',
-    spinner: '',
-  });
-  const [rtnFabricType, setRtnFabricType] = useState('');
-  const [rtnReason, setRtnReason] = useState<ReturnReason>('Excess Yarn Return');
-  const [rtnQty, setRtnQty] = useState('');
-  const [rtnNotes, setRtnNotes] = useState('');
+  // Option 2: Multi-order Return Received state (1..10 lines under one Return Number)
+  const [rtnLines, setRtnLines] = useState<ReturnDraftLine[]>(() => [makeRtnLine(1001)]);
+  const [rtnHeaderNotes, setRtnHeaderNotes] = useState('');
   const [submittingRtn, setSubmittingRtn] = useState(false);
   const [rtnError, setRtnError] = useState<string | null>(null);
   const [rtnSuccess, setRtnSuccess] = useState<string | null>(null);
   const [returnRows, setReturnRows] = useState<ReturnRow[]>([]);
   const [loadingReturns, setLoadingReturns] = useState(false);
 
-  // Inline Confirm Received drafts
-  const [receivedDrafts, setReceivedDrafts] = useState<Record<string, { qty: string; note: string }>>({});
-  const [confirmingReturnNo, setConfirmingReturnNo] = useState<string | null>(null);
+  // Inline Confirm Received drafts keyed by unique row.id (safe for multi-line return_no)
+  const [receivedDrafts, setReceivedDrafts] = useState<Record<number, { qty: string; note: string }>>({});
+  const [confirmingReturnId, setConfirmingReturnId] = useState<number | null>(null);
   const [returnActionMsg, setReturnActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const fetchRecentRequisitions = useCallback(async () => {
@@ -121,15 +168,15 @@ export function RequisitionView({
         .from('returns')
         .select('*')
         .order('id', { ascending: false })
-        .limit(100);
+        .limit(200);
       if (error) throw error;
       const list = (data as ReturnRow[]) ?? [];
       setReturnRows(list);
       setReceivedDrafts((prev) => {
         const next = { ...prev };
         for (const r of list) {
-          if (r.status === 'Pending Receipt' && !next[r.return_no]) {
-            next[r.return_no] = { qty: String(r.return_qty), note: '' };
+          if (r.status === 'Pending Receipt' && !next[r.id]) {
+            next[r.id] = { qty: String(r.return_qty), note: '' };
           }
         }
         return next;
@@ -141,7 +188,6 @@ export function RequisitionView({
     }
   }, []);
 
-  // Dropdown combinations come straight from browser memory cache (zero DB calls on tab switch)
   useEffect(() => {
     void fetchRecentRequisitions();
     void fetchReturns();
@@ -152,6 +198,22 @@ export function RequisitionView({
     for (const r of recentReqs) map[r.status] = (map[r.status] ?? 0) + 1;
     return map;
   }, [recentReqs]);
+
+  const challanTotals = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of recentReqs) {
+      map.set(r.challan_no, (map.get(r.challan_no) ?? 0) + 1);
+    }
+    return map;
+  }, [recentReqs]);
+
+  const returnTotals = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of returnRows) {
+      map.set(r.return_no, (map.get(r.return_no) ?? 0) + 1);
+    }
+    return map;
+  }, [returnRows]);
 
   const { orderSuggestions, countSuggestions, fabricSuggestions } = useMemo(() => {
     const orders = new Set<string>();
@@ -201,91 +263,242 @@ export function RequisitionView({
     }
   }
 
-  // Live Stock / Que / Max calculation for the current selection
-  const selectionStats = useMemo(() => {
-    const matches = combinations.filter((c) => {
-      if (reqFilters.allocated_order_wa && c.allocated_order_wa.toLowerCase() !== reqFilters.allocated_order_wa.toLowerCase()) return false;
-      if (reqFilters.physical_count && c.physical_count.toLowerCase() !== reqFilters.physical_count.toLowerCase()) return false;
-      if (reqFilters.physical_lot && c.physical_lot.toLowerCase() !== reqFilters.physical_lot.toLowerCase()) return false;
-      if (reqFilters.spinner && c.spinner.toLowerCase() !== reqFilters.spinner.toLowerCase()) return false;
-      return true;
-    });
+  // Per-line Stock / Que / Max calculation accounting for duplicate yarn keys across lines in same draft
+  const lineStatsMap = useMemo(() => {
+    const draftQtyByKey = new Map<string, number>();
+    for (const line of reqLines) {
+      if (
+        line.filters.allocated_order_wa &&
+        line.filters.physical_count &&
+        line.filters.physical_lot &&
+        line.filters.spinner
+      ) {
+        const q = Number.parseFloat(line.requiredQty);
+        if (Number.isFinite(q) && q > 0) {
+          const k = comboKey(line.filters);
+          draftQtyByKey.set(k, (draftQtyByKey.get(k) ?? 0) + q);
+        }
+      }
+    }
 
-    const isComplete = Boolean(
-      reqFilters.allocated_order_wa &&
-        reqFilters.physical_count &&
-        reqFilters.physical_lot &&
-        reqFilters.spinner
-    );
+    const result = new Map<number, { isComplete: boolean; matchedCount: number; stock: number; queued: number; max: number; otherDraftQty: number }>();
 
-    const stock = matches.reduce((sum, r) => sum + Number(r.stock_qty || 0), 0);
-    const queued = matches.reduce((sum, r) => sum + Number(r.queued_qty || 0), 0);
-    const max = Math.max(stock - queued, 0);
+    for (const line of reqLines) {
+      const f = line.filters;
+      const matches = f.allocated_order_wa
+        ? combinations.filter((c) => {
+            if (f.allocated_order_wa && c.allocated_order_wa.toLowerCase() !== f.allocated_order_wa.toLowerCase()) return false;
+            if (f.physical_count && c.physical_count.toLowerCase() !== f.physical_count.toLowerCase()) return false;
+            if (f.physical_lot && c.physical_lot.toLowerCase() !== f.physical_lot.toLowerCase()) return false;
+            if (f.spinner && c.spinner.toLowerCase() !== f.spinner.toLowerCase()) return false;
+            return true;
+          })
+        : [];
 
-    return {
-      isComplete,
-      matchedCount: matches.length,
-      stock: Math.round(stock * 100) / 100,
-      queued: Math.round(queued * 100) / 100,
-      max: Math.round(max * 100) / 100,
-    };
-  }, [combinations, reqFilters]);
+      const isComplete = Boolean(f.allocated_order_wa && f.physical_count && f.physical_lot && f.spinner);
+      const stock = matches.reduce((sum, r) => sum + Number(r.stock_qty || 0), 0);
+      const queued = matches.reduce((sum, r) => sum + Number(r.queued_qty || 0), 0);
+
+      let otherDraftQty = 0;
+      if (isComplete) {
+        const ownQty = Number.parseFloat(line.requiredQty);
+        const totalDraft = draftQtyByKey.get(comboKey(f)) ?? 0;
+        otherDraftQty = Math.max(0, Math.round((totalDraft - (Number.isFinite(ownQty) && ownQty > 0 ? ownQty : 0)) * 100) / 100);
+      }
+
+      const max = Math.max(0, stock - queued - otherDraftQty);
+
+      result.set(line.uid, {
+        isComplete,
+        matchedCount: matches.length,
+        stock: Math.round(stock * 100) / 100,
+        queued: Math.round(queued * 100) / 100,
+        max: Math.round(max * 100) / 100,
+        otherDraftQty,
+      });
+    }
+    return result;
+  }, [combinations, reqLines]);
+
+  const totalReqDraftQty = useMemo(() => {
+    return reqLines.reduce((sum, l) => {
+      const n = Number.parseFloat(l.requiredQty);
+      return sum + (Number.isFinite(n) && n > 0 ? n : 0);
+    }, 0);
+  }, [reqLines]);
+
+  const totalRtnDraftQty = useMemo(() => {
+    return rtnLines.reduce((sum, l) => {
+      const n = Number.parseFloat(l.returnQty);
+      return sum + (Number.isFinite(n) && n > 0 ? n : 0);
+    }, 0);
+  }, [rtnLines]);
+
+  function addReqLine() {
+    if (reqLines.length >= MAX_LINES_PER_CHALLAN) return;
+    setReqLines((prev) => [...prev, makeReqLine(allocUid())]);
+    setReqError(null);
+  }
+
+  function removeReqLine(uid: number) {
+    setReqLines((prev) => (prev.length <= 1 ? prev : prev.filter((l) => l.uid !== uid)));
+    setReqError(null);
+  }
+
+  function updateReqLine(uid: number, patch: Partial<RequisitionDraftLine>) {
+    setReqLines((prev) => prev.map((l) => (l.uid === uid ? { ...l, ...patch } : l)));
+  }
+
+  function addRtnLine() {
+    if (rtnLines.length >= MAX_LINES_PER_CHALLAN) return;
+    setRtnLines((prev) => [...prev, makeRtnLine(allocUid())]);
+    setRtnError(null);
+  }
+
+  function removeRtnLine(uid: number) {
+    setRtnLines((prev) => (prev.length <= 1 ? prev : prev.filter((l) => l.uid !== uid)));
+    setRtnError(null);
+  }
+
+  function updateRtnLine(uid: number, patch: Partial<ReturnDraftLine>) {
+    setRtnLines((prev) => prev.map((l) => (l.uid === uid ? { ...l, ...patch } : l)));
+  }
 
   async function handleSubmitRequisition(e: React.FormEvent) {
     e.preventDefault();
     setReqError(null);
     setReqSuccess(null);
 
-    if (!selectionStats.isComplete) {
-      setReqError('Select Order Number, Yarn Count, Yarn Lot, and Spinner from the dropdowns.');
+    if (reqLines.length < 1 || reqLines.length > MAX_LINES_PER_CHALLAN) {
+      setReqError(`A challan must contain between 1 and ${MAX_LINES_PER_CHALLAN} order lines.`);
       return;
     }
-    if (!fabricType.trim()) {
-      setReqError('Fabric Type is required.');
-      return;
-    }
-    const qtyNum = Number.parseFloat(requiredQty);
-    if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
-      setReqError('Enter a valid Required Qty greater than 0.');
-      return;
-    }
-    if (selectionStats.matchedCount > 0 && qtyNum > selectionStats.max) {
-      setReqError(
-        `Required Qty (${formatQty(qtyNum)}) exceeds available Max Qty (${formatQty(selectionStats.max)}).`
-      );
-      return;
+
+    const itemsPayload: Array<{
+      allocated_order_wa: string;
+      fabric_type: string;
+      physical_count: string;
+      physical_lot: string;
+      spinner: string;
+      required_qty: number;
+      notes: string;
+    }> = [];
+
+    for (let i = 0; i < reqLines.length; i++) {
+      const line = reqLines[i];
+      const lineLabel = `Line ${i + 1}`;
+      const stats = lineStatsMap.get(line.uid);
+
+      if (!stats?.isComplete) {
+        setReqError(`${lineLabel}: Select Order Number, Yarn Count, Yarn Lot, and Spinner from the dropdowns.`);
+        return;
+      }
+      if (!line.fabricType.trim()) {
+        setReqError(`${lineLabel}: Fabric Type is required.`);
+        return;
+      }
+      const qtyNum = Number.parseFloat(line.requiredQty);
+      if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+        setReqError(`${lineLabel}: Enter a valid Required Qty greater than 0.`);
+        return;
+      }
+      if (stats.matchedCount > 0 && qtyNum > stats.max) {
+        setReqError(
+          `${lineLabel}: Required Qty (${formatQty(qtyNum)}) exceeds available Max Qty (${formatQty(stats.max)})${
+            stats.otherDraftQty > 0 ? ` after ${formatQty(stats.otherDraftQty)} kg reserved on other lines in this challan` : ''
+          }.`
+        );
+        return;
+      }
+
+      itemsPayload.push({
+        allocated_order_wa: line.filters.allocated_order_wa.trim(),
+        fabric_type: line.fabricType.trim(),
+        physical_count: line.filters.physical_count.trim(),
+        physical_lot: line.filters.physical_lot.trim(),
+        spinner: line.filters.spinner.trim(),
+        required_qty: Math.round(qtyNum * 100) / 100,
+        notes: line.note.trim(),
+      });
     }
 
     setSubmittingReq(true);
     try {
       const client = requireSupabase();
-      const { data, error } = await client.rpc('submit_requisition', {
+      const batchRes = await client.rpc('submit_requisition_batch', {
         p_requester_name: currentUser.user_name,
         p_assigned_unit: currentUser.assigned_unit,
-        p_allocated_order_wa: reqFilters.allocated_order_wa.trim(),
-        p_fabric_type: fabricType.trim(),
-        p_physical_count: reqFilters.physical_count.trim(),
-        p_physical_lot: reqFilters.physical_lot.trim(),
-        p_spinner: reqFilters.spinner.trim(),
-        p_required_qty: qtyNum,
-        p_notes: reqNotes.trim(),
+        p_items: itemsPayload,
+        p_notes: reqHeaderNotes.trim(),
       });
 
-      if (error) throw error;
-
-      const created = (data as { requisition?: RequisitionRow } | null)?.requisition ?? null;
-      setReqSuccess(created);
-      setRequiredQty('');
-      setReqNotes('');
-      setFabricType('');
-
-      // Update local browser cache + recent list immediately (zero extra DB download egress!)
-      if (created) {
-        onPatchCombination(created, { queuedDelta: Number(created.required_qty) });
-        setRecentReqs((prev) => [created, ...prev]);
+      if (!batchRes.error && batchRes.data) {
+        const payload = batchRes.data as {
+          challan_no?: string;
+          count?: number;
+          total_qty?: number;
+          requisitions?: RequisitionRow[];
+        };
+        const createdRows = Array.isArray(payload.requisitions) ? payload.requisitions : [];
+        if (createdRows.length > 0) {
+          for (const row of createdRows) {
+            onPatchCombination(row, { queuedDelta: Number(row.required_qty) });
+          }
+          setRecentReqs((prev) => [...createdRows.slice().reverse(), ...prev]);
+          setReqSuccess({
+            challanNo: payload.challan_no || createdRows[0].challan_no,
+            count: Number(payload.count ?? createdRows.length),
+            totalQty: Number(payload.total_qty ?? totalReqDraftQty),
+            firstRow: createdRows[0],
+          });
+        }
+        setReqLines([makeReqLine(allocUid())]);
+        setReqHeaderNotes('');
+        return;
       }
+
+      if (batchRes.error && isMissingFunctionError(batchRes.error)) {
+        if (itemsPayload.length === 1) {
+          const single = itemsPayload[0];
+          const combinedNote = reqHeaderNotes.trim() && single.notes
+            ? `${reqHeaderNotes.trim()} | ${single.notes}`
+            : single.notes || reqHeaderNotes.trim();
+          const { data, error } = await client.rpc('submit_requisition', {
+            p_requester_name: currentUser.user_name,
+            p_assigned_unit: currentUser.assigned_unit,
+            p_allocated_order_wa: single.allocated_order_wa,
+            p_fabric_type: single.fabric_type,
+            p_physical_count: single.physical_count,
+            p_physical_lot: single.physical_lot,
+            p_spinner: single.spinner,
+            p_required_qty: single.required_qty,
+            p_notes: combinedNote,
+          });
+          if (error) throw error;
+          const created = (data as { requisition?: RequisitionRow } | null)?.requisition ?? null;
+          if (created) {
+            onPatchCombination(created, { queuedDelta: Number(created.required_qty) });
+            setRecentReqs((prev) => [created, ...prev]);
+            setReqSuccess({
+              challanNo: created.challan_no,
+              count: 1,
+              totalQty: Number(created.required_qty),
+              firstRow: created,
+            });
+          }
+          setReqLines([makeReqLine(allocUid())]);
+          setReqHeaderNotes('');
+          return;
+        }
+        setReqError(
+          'Multi-order challan SQL function is not installed yet. Run the updated supabase_schema.sql once in Supabase SQL Editor and try again.'
+        );
+        return;
+      }
+
+      throw batchRes.error;
     } catch (err) {
-      setReqError(`[Submit requisition] ${extractSupabaseError(err, 'Failed to submit requisition.')}`);
+      setReqError(`[Submit requisition] ${extractSupabaseError(err, 'Failed to submit requisition challan.')}`);
     } finally {
       setSubmittingReq(false);
     }
@@ -296,56 +509,133 @@ export function RequisitionView({
     setRtnError(null);
     setRtnSuccess(null);
 
-    if (
-      !rtnFilters.allocated_order_wa.trim() ||
-      !rtnFilters.physical_count.trim() ||
-      !rtnFilters.physical_lot.trim() ||
-      !rtnFilters.spinner.trim()
-    ) {
-      setRtnError('Select Order Number, Yarn Count, Yarn Lot, and Spinner.');
+    if (rtnLines.length < 1 || rtnLines.length > MAX_LINES_PER_CHALLAN) {
+      setRtnError(`A return challan must contain between 1 and ${MAX_LINES_PER_CHALLAN} order lines.`);
       return;
     }
-    if (!rtnFabricType.trim()) {
-      setRtnError('Fabric Type is required.');
-      return;
-    }
-    const qtyNum = Number.parseFloat(rtnQty);
-    if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
-      setRtnError('Enter a valid Return Qty greater than 0.');
-      return;
+
+    const itemsPayload: Array<{
+      allocated_order_wa: string;
+      fabric_type: string;
+      physical_count: string;
+      physical_lot: string;
+      spinner: string;
+      return_qty: number;
+      reason: string;
+      notes: string;
+    }> = [];
+
+    for (let i = 0; i < rtnLines.length; i++) {
+      const line = rtnLines[i];
+      const lineLabel = `Line ${i + 1}`;
+      if (
+        !line.filters.allocated_order_wa.trim() ||
+        !line.filters.physical_count.trim() ||
+        !line.filters.physical_lot.trim() ||
+        !line.filters.spinner.trim()
+      ) {
+        setRtnError(`${lineLabel}: Select Order Number, Yarn Count, Yarn Lot, and Spinner.`);
+        return;
+      }
+      if (!line.fabricType.trim()) {
+        setRtnError(`${lineLabel}: Fabric Type is required.`);
+        return;
+      }
+      const qtyNum = Number.parseFloat(line.returnQty);
+      if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+        setRtnError(`${lineLabel}: Enter a valid Return Qty greater than 0.`);
+        return;
+      }
+
+      itemsPayload.push({
+        allocated_order_wa: line.filters.allocated_order_wa.trim(),
+        fabric_type: line.fabricType.trim(),
+        physical_count: line.filters.physical_count.trim(),
+        physical_lot: line.filters.physical_lot.trim(),
+        spinner: line.filters.spinner.trim(),
+        return_qty: Math.round(qtyNum * 100) / 100,
+        reason: line.reason,
+        notes: line.note.trim(),
+      });
     }
 
     setSubmittingRtn(true);
     try {
       const client = requireSupabase();
-      const { data, error } = await client.rpc('submit_return', {
+      const batchRes = await client.rpc('submit_return_batch', {
         p_returned_by: currentUser.user_name,
         p_assigned_unit: currentUser.assigned_unit,
-        p_allocated_order_wa: rtnFilters.allocated_order_wa.trim(),
-        p_fabric_type: rtnFabricType.trim(),
-        p_physical_count: rtnFilters.physical_count.trim(),
-        p_physical_lot: rtnFilters.physical_lot.trim(),
-        p_spinner: rtnFilters.spinner.trim(),
-        p_return_qty: qtyNum,
-        p_reason: rtnReason,
-        p_notes: rtnNotes.trim(),
+        p_items: itemsPayload,
+        p_notes: rtnHeaderNotes.trim(),
       });
 
-      if (error) throw error;
-      const created = (data as { return_entry?: ReturnRow } | null)?.return_entry;
-      setRtnSuccess(
-        `Return ${created?.return_no ?? ''} logged for receipt confirmation (${formatQty(qtyNum)} kg).`
-      );
-      setRtnQty('');
-      setRtnNotes('');
-      setRtnFabricType('');
-      if (created) {
-        setReturnRows((prev) => [created, ...prev]);
-        setReceivedDrafts((prev) => ({
-          ...prev,
-          [created.return_no]: { qty: String(created.return_qty), note: '' },
-        }));
+      if (!batchRes.error && batchRes.data) {
+        const payload = batchRes.data as {
+          return_no?: string;
+          count?: number;
+          total_qty?: number;
+          return_entries?: ReturnRow[];
+        };
+        const createdRows = Array.isArray(payload.return_entries) ? payload.return_entries : [];
+        if (createdRows.length > 0) {
+          setReturnRows((prev) => [...createdRows.slice().reverse(), ...prev]);
+          setReceivedDrafts((prev) => {
+            const next = { ...prev };
+            for (const row of createdRows) {
+              next[row.id] = { qty: String(row.return_qty), note: '' };
+            }
+            return next;
+          });
+        }
+        setRtnSuccess(
+          `Return ${payload.return_no ?? ''} logged with ${payload.count ?? createdRows.length} order line(s) (${formatQty(Number(payload.total_qty ?? totalRtnDraftQty))} kg total).`
+        );
+        setRtnLines([makeRtnLine(allocUid())]);
+        setRtnHeaderNotes('');
+        return;
       }
+
+      if (batchRes.error && isMissingFunctionError(batchRes.error)) {
+        if (itemsPayload.length === 1) {
+          const single = itemsPayload[0];
+          const combinedNote = rtnHeaderNotes.trim() && single.notes
+            ? `${rtnHeaderNotes.trim()} | ${single.notes}`
+            : single.notes || rtnHeaderNotes.trim();
+          const { data, error } = await client.rpc('submit_return', {
+            p_returned_by: currentUser.user_name,
+            p_assigned_unit: currentUser.assigned_unit,
+            p_allocated_order_wa: single.allocated_order_wa,
+            p_fabric_type: single.fabric_type,
+            p_physical_count: single.physical_count,
+            p_physical_lot: single.physical_lot,
+            p_spinner: single.spinner,
+            p_return_qty: single.return_qty,
+            p_reason: single.reason,
+            p_notes: combinedNote,
+          });
+          if (error) throw error;
+          const created = (data as { return_entry?: ReturnRow } | null)?.return_entry;
+          if (created) {
+            setReturnRows((prev) => [created, ...prev]);
+            setReceivedDrafts((prev) => ({
+              ...prev,
+              [created.id]: { qty: String(created.return_qty), note: '' },
+            }));
+          }
+          setRtnSuccess(
+            `Return ${created?.return_no ?? ''} logged for receipt confirmation (${formatQty(single.return_qty)} kg).`
+          );
+          setRtnLines([makeRtnLine(allocUid())]);
+          setRtnHeaderNotes('');
+          return;
+        }
+        setRtnError(
+          'Multi-order return SQL function is not installed yet. Run the updated supabase_schema.sql once in Supabase SQL Editor and try again.'
+        );
+        return;
+      }
+
+      throw batchRes.error;
     } catch (err) {
       setRtnError(`[Submit return] ${extractSupabaseError(err, 'Failed to submit yarn return.')}`);
     } finally {
@@ -354,23 +644,23 @@ export function RequisitionView({
   }
 
   async function handleConfirmReceived(row: ReturnRow) {
-    const draft = receivedDrafts[row.return_no] ?? { qty: String(row.return_qty), note: '' };
+    const draft = receivedDrafts[row.id] ?? { qty: String(row.return_qty), note: '' };
     const receivedNum = Number.parseFloat(draft.qty);
     if (!Number.isFinite(receivedNum) || receivedNum <= 0) {
-      setReturnActionMsg({ type: 'err', text: `Enter a valid Received Qty for ${row.return_no}.` });
+      setReturnActionMsg({ type: 'err', text: `Enter a valid Received Qty for ${row.return_no} (${row.allocated_order_wa}).` });
       return;
     }
 
     const prevReturns = returnRows;
     const todayDhaka = getDhakaToday();
-    setConfirmingReturnNo(row.return_no);
+    setConfirmingReturnId(row.id);
     setReturnActionMsg({
       type: 'ok',
-      text: `${row.return_no} confirmed received (${formatQty(receivedNum)} kg) — syncing DB...`,
+      text: `${row.return_no} (${row.allocated_order_wa}) confirmed received (${formatQty(receivedNum)} kg) — syncing DB...`,
     });
     setReturnRows((curr) =>
       curr.map((r) =>
-        r.return_no === row.return_no
+        r.id === row.id
           ? {
               ...r,
               status: 'Received',
@@ -390,13 +680,14 @@ export function RequisitionView({
         p_receiver_name: currentUser.user_name,
         p_received_qty: receivedNum,
         p_note: draft.note.trim(),
+        p_id: row.id,
       });
       if (error) throw error;
 
       const info = data as { stock_date?: string; created_new_stock_row?: boolean } | null;
       setReturnActionMsg({
         type: 'ok',
-        text: `${row.return_no} confirmed received (${formatQty(receivedNum)} kg) and added back to today's stock (${info?.stock_date ?? 'today'})${info?.created_new_stock_row ? ' (new row created)' : ''}.`,
+        text: `${row.return_no} (${row.allocated_order_wa}) confirmed received (${formatQty(receivedNum)} kg) and added back to today's stock (${info?.stock_date ?? 'today'})${info?.created_new_stock_row ? ' (new row created)' : ''}.`,
       });
     } catch (err) {
       setReturnRows(prevReturns);
@@ -406,7 +697,7 @@ export function RequisitionView({
         text: `[Confirm return] ${extractSupabaseError(err, `Failed to confirm receipt for ${row.return_no}.`)}`,
       });
     } finally {
-      setConfirmingReturnNo(null);
+      setConfirmingReturnId(null);
     }
   }
 
@@ -470,14 +761,21 @@ export function RequisitionView({
 
       {subTab === 'requisition' ? (
         <div className="space-y-6">
-          <section className="rounded-lg border border-[#E2E8F0] bg-white p-6">
-            <h2 className="text-sm font-semibold text-[#0F172A]">1. Yarn Requisition</h2>
-            <p className="mt-0.5 text-xs text-[#64748B]">
-              Atomic row-locked submission prevents concurrent over-booking against active stock.
-            </p>
+          <section className="rounded-lg border border-[#E2E8F0] bg-white p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#0F172A]">1. Yarn Requisition</h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  Add up to {MAX_LINES_PER_CHALLAN} orders under a single Challan Number. Atomic validation prevents over-booking.
+                </p>
+              </div>
+              <span className="font-mono text-xs font-medium text-[#475569] tabular-nums whitespace-nowrap">
+                Orders: {reqLines.length} / {MAX_LINES_PER_CHALLAN}
+              </span>
+            </div>
 
             <form onSubmit={handleSubmitRequisition} className="mt-5 space-y-5">
-              {/* Auto-filled Requester + Manual Fabric Type */}
+              {/* Shared Challan Header */}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div>
                   <label className="block text-xs font-medium text-[#334155]">Requester Name</label>
@@ -498,111 +796,145 @@ export function RequisitionView({
                   />
                 </div>
                 <div>
-                  <label htmlFor="req-fabric-type" className="block text-xs font-medium text-[#334155]">
-                    Fabric Type <span className="text-[#B91C1C]">*</span>
+                  <label htmlFor="req-header-notes" className="block text-xs font-medium text-[#334155]">
+                    Challan Remarks (optional)
                   </label>
                   <input
-                    id="req-fabric-type"
+                    id="req-header-notes"
                     type="text"
-                    required
-                    value={fabricType}
-                    onChange={(e) => setFabricType(e.target.value)}
-                    placeholder="e.g. Single Jersey 160 GSM"
+                    value={reqHeaderNotes}
+                    onChange={(e) => setReqHeaderNotes(e.target.value)}
+                    placeholder="Shared remarks for all orders in this challan"
                     className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
                   />
                 </div>
               </div>
 
-              {/* Dependent Searchable Yarn Selectors */}
-              <DependentYarnFilters
-                idPrefix="req"
-                combinations={combinations}
-                availableOrders={availableOrders}
-                availableCounts={availableCounts}
-                availableSpinners={availableSpinners}
-                loadingOrder={loadingOrder}
-                onOrderSelected={onEnsureOrderLoaded}
-                value={reqFilters}
-                onChange={(next) => {
-                  setReqFilters(next);
-                  setReqError(null);
-                }}
-                required
-                resetChildrenOnOrderClear
-              />
+              {/* Dynamic Order Lines (1..10) */}
+              <div className="space-y-4">
+                {reqLines.map((line, index) => {
+                  const stats = lineStatsMap.get(line.uid);
+                  const hasOrder = Boolean(line.filters.allocated_order_wa);
+                  return (
+                    <div
+                      key={line.uid}
+                      className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC]/60 p-4 space-y-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2.5">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                          <span className="font-semibold text-[#0F172A]">Order Line {index + 1}</span>
+                          {hasOrder && (
+                            <span className="font-mono text-[11px] tabular-nums text-[#475569]">
+                              Stock:{' '}
+                              <strong className="text-[#0F172A]">
+                                {loadingOrder && stats?.matchedCount === 0 ? '...' : formatQty(stats?.stock ?? 0)}
+                              </strong>
+                              {' · '}Que:{' '}
+                              <strong className="text-[#B45309]">
+                                {loadingOrder && stats?.matchedCount === 0 ? '...' : formatQty(stats?.queued ?? 0)}
+                              </strong>
+                              {' · '}Max:{' '}
+                              <strong className={(stats?.max ?? 0) > 0 ? 'text-[#15803D]' : 'text-[#B91C1C]'}>
+                                {loadingOrder && stats?.matchedCount === 0 ? '...' : formatQty(stats?.max ?? 0)}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                        {reqLines.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => removeReqLine(line.uid)}
+                            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEF2F2] whitespace-nowrap shrink-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Remove
+                          </button>
+                        )}
+                      </div>
 
-              {/* Live Stock / Que / Max Readout */}
-              <div className="grid grid-cols-3 divide-x divide-[#E2E8F0] rounded-md border border-[#E2E8F0] bg-[#F8FAFC]">
-                <div className="px-4 py-3">
-                  <div className="text-[11px] font-medium text-[#64748B]">Stock Qty</div>
-                  <div className="mt-0.5 font-mono text-lg font-semibold text-[#0F172A] tabular-nums">
-                    {!reqFilters.allocated_order_wa
-                      ? '—'
-                      : loadingOrder && selectionStats.matchedCount === 0
-                      ? '...'
-                      : formatQty(selectionStats.stock)}
-                  </div>
-                </div>
-                <div className="px-4 py-3">
-                  <div className="text-[11px] font-medium text-[#64748B]">Que (Pending + Approved)</div>
-                  <div className="mt-0.5 font-mono text-lg font-semibold text-[#B45309] tabular-nums">
-                    {!reqFilters.allocated_order_wa
-                      ? '—'
-                      : loadingOrder && selectionStats.matchedCount === 0
-                      ? '...'
-                      : formatQty(selectionStats.queued)}
-                  </div>
-                </div>
-                <div className="px-4 py-3">
-                  <div className="text-[11px] font-medium text-[#64748B]">Max Available</div>
-                  <div
-                    className={`mt-0.5 font-mono text-lg font-semibold tabular-nums ${
-                      reqFilters.allocated_order_wa && !(loadingOrder && selectionStats.matchedCount === 0)
-                        ? selectionStats.max > 0
-                          ? 'text-[#15803D]'
-                          : 'text-[#B91C1C]'
-                        : 'text-[#0F172A]'
-                    }`}
-                  >
-                    {!reqFilters.allocated_order_wa
-                      ? '—'
-                      : loadingOrder && selectionStats.matchedCount === 0
-                      ? '...'
-                      : formatQty(selectionStats.max)}
-                  </div>
-                </div>
+                      <DependentYarnFilters
+                        idPrefix={`req-${line.uid}`}
+                        combinations={combinations}
+                        availableOrders={availableOrders}
+                        availableCounts={availableCounts}
+                        availableSpinners={availableSpinners}
+                        loadingOrder={loadingOrder}
+                        onOrderSelected={onEnsureOrderLoaded}
+                        value={line.filters}
+                        onChange={(next) => {
+                          updateReqLine(line.uid, { filters: next });
+                          setReqError(null);
+                        }}
+                        required
+                        resetChildrenOnOrderClear
+                      />
+
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                        <div>
+                          <label htmlFor={`req-fabric-${line.uid}`} className="block text-xs font-medium text-[#334155]">
+                            Fabric Type <span className="text-[#B91C1C]">*</span>
+                          </label>
+                          <input
+                            id={`req-fabric-${line.uid}`}
+                            type="text"
+                            required
+                            value={line.fabricType}
+                            onChange={(e) => updateReqLine(line.uid, { fabricType: e.target.value })}
+                            placeholder="e.g. Single Jersey 160 GSM"
+                            className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor={`req-qty-${line.uid}`} className="block text-xs font-medium text-[#334155]">
+                            Required Qty (kg) <span className="text-[#B91C1C]">*</span>
+                          </label>
+                          <input
+                            id={`req-qty-${line.uid}`}
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            required
+                            value={line.requiredQty}
+                            onChange={(e) => updateReqLine(line.uid, { requiredQty: e.target.value })}
+                            placeholder="0.00"
+                            className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-sm text-[#0F172A] tabular-nums focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor={`req-note-${line.uid}`} className="block text-xs font-medium text-[#334155]">
+                            Line Remark
+                          </label>
+                          <input
+                            id={`req-note-${line.uid}`}
+                            type="text"
+                            value={line.note}
+                            onChange={(e) => updateReqLine(line.uid, { note: e.target.value })}
+                            placeholder="Optional machine / batch note"
+                            className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div>
-                  <label htmlFor="req-qty" className="block text-xs font-medium text-[#334155]">
-                    Required Qty (kg) <span className="text-[#B91C1C]">*</span>
-                  </label>
-                  <input
-                    id="req-qty"
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    required
-                    value={requiredQty}
-                    onChange={(e) => setRequiredQty(e.target.value)}
-                    placeholder="0.00"
-                    className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-sm text-[#0F172A] tabular-nums focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label htmlFor="req-notes" className="block text-xs font-medium text-[#334155]">
-                    Remarks
-                  </label>
-                  <input
-                    id="req-notes"
-                    type="text"
-                    value={reqNotes}
-                    onChange={(e) => setReqNotes(e.target.value)}
-                    placeholder="Optional machine / knitting batch remarks"
-                    className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
-                  />
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={addReqLine}
+                  disabled={reqLines.length >= MAX_LINES_PER_CHALLAN}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Another Order ({reqLines.length}/{MAX_LINES_PER_CHALLAN})
+                </button>
+
+                {reqLines.length >= MAX_LINES_PER_CHALLAN && (
+                  <span className="text-[11px] text-[#B45309]">
+                    Maximum {MAX_LINES_PER_CHALLAN} orders per challan reached.
+                  </span>
+                )}
               </div>
 
               {reqError && (
@@ -617,13 +949,14 @@ export function RequisitionView({
                   <div className="flex items-center gap-2 font-medium">
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
                     <span>
-                      Submitted <span className="font-mono font-semibold">{reqSuccess.challan_no}</span> for{' '}
-                      <span className="font-mono">{formatQty(reqSuccess.required_qty)} kg</span> (Pending Approval).
+                      Submitted <span className="font-mono font-semibold">{reqSuccess.challanNo}</span> with{' '}
+                      <span className="font-mono">{reqSuccess.count}</span> order line{reqSuccess.count === 1 ? '' : 's'} · Total{' '}
+                      <span className="font-mono">{formatQty(reqSuccess.totalQty)} kg</span> (Pending Approval).
                     </span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onPrintChallan(reqSuccess)}
+                    onClick={() => onPrintChallan(reqSuccess.firstRow)}
                     className="inline-flex items-center gap-1.5 rounded-md bg-white px-3 py-1.5 text-xs font-medium text-[#166534] border border-[#86EFAC] hover:bg-[#DCFCE7] whitespace-nowrap shrink-0"
                   >
                     <Printer className="h-3.5 w-3.5" />
@@ -632,27 +965,37 @@ export function RequisitionView({
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-3 border-t border-[#E2E8F0] pt-4">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setReqFilters({ allocated_order_wa: '', physical_count: '', physical_lot: '', spinner: '' });
-                    setFabricType('');
-                    setRequiredQty('');
-                    setReqNotes('');
-                    setReqError(null);
-                  }}
-                  className="rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#334155] hover:bg-[#F1F5F9]"
-                >
-                  Clear Form
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingReq}
-                  className="rounded-md bg-[#1E3A5F] px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#162C49] disabled:opacity-50"
-                >
-                  {submittingReq ? 'Submitting...' : 'Submit Requisition'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4">
+                <div className="text-xs text-[#475569] tabular-nums">
+                  Total Lines: <span className="font-mono font-semibold text-[#0F172A]">{reqLines.length}</span>
+                  {' · '}Total Qty:{' '}
+                  <span className="font-mono font-semibold text-[#0F172A]">{formatQty(totalReqDraftQty)} kg</span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReqLines([makeReqLine(allocUid())]);
+                      setReqHeaderNotes('');
+                      setReqError(null);
+                    }}
+                    className="rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#334155] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                  >
+                    Clear All
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submittingReq}
+                    className="rounded-md bg-[#1E3A5F] px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {submittingReq
+                      ? 'Submitting...'
+                      : reqLines.length > 1
+                      ? `Submit Challan (${reqLines.length} Orders)`
+                      : 'Submit Requisition'}
+                  </button>
+                </div>
               </div>
             </form>
           </section>
@@ -719,40 +1062,48 @@ export function RequisitionView({
                       </td>
                     </tr>
                   ) : (
-                    filteredRecentReqs.map((req) => (
-                      <tr key={req.id} className="hover:bg-[#F8FAFC]">
-                        <td className="px-4 py-2.5 font-mono font-medium text-[#0F172A] whitespace-nowrap">
-                          {req.challan_no}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[#475569] tabular-nums whitespace-nowrap">
-                          {req.created_date}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[#334155] whitespace-nowrap">
-                          {req.allocated_order_wa}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[#334155] whitespace-nowrap">
-                          {req.physical_count} · {req.physical_lot}
-                        </td>
-                        <td className="px-4 py-2.5 text-[#334155] whitespace-nowrap">{req.spinner}</td>
-                        <td className="px-4 py-2.5 text-[#475569] whitespace-nowrap">{req.fabric_type}</td>
-                        <td className="px-4 py-2.5 text-right font-mono font-medium tabular-nums whitespace-nowrap">
-                          {formatQty(req.required_qty)}
-                        </td>
-                        <td className="px-4 py-2.5">
-                          <StatusText status={req.status} />
-                        </td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onPrintChallan(req)}
-                            className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9] active:scale-[0.97]"
-                          >
-                            <Printer className="h-3 w-3" />
-                            Print
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                    filteredRecentReqs.map((req) => {
+                      const totalLines = challanTotals.get(req.challan_no) ?? 1;
+                      return (
+                        <tr key={req.id} className="hover:bg-[#F8FAFC]">
+                          <td className="px-4 py-2.5 font-mono font-medium text-[#0F172A] whitespace-nowrap">
+                            <div>{req.challan_no}</div>
+                            {totalLines > 1 && (
+                              <div className="text-[10px] font-normal text-[#64748B] tabular-nums">
+                                Line {req.line_no ?? 1}/{totalLines}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-[#475569] tabular-nums whitespace-nowrap">
+                            {req.created_date}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-[#334155] whitespace-nowrap">
+                            {req.allocated_order_wa}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-[#334155] whitespace-nowrap">
+                            {req.physical_count} · {req.physical_lot}
+                          </td>
+                          <td className="px-4 py-2.5 text-[#334155] whitespace-nowrap">{req.spinner}</td>
+                          <td className="px-4 py-2.5 text-[#475569] whitespace-nowrap">{req.fabric_type}</td>
+                          <td className="px-4 py-2.5 text-right font-mono font-medium tabular-nums whitespace-nowrap">
+                            {formatQty(req.required_qty)}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <StatusText status={req.status} />
+                          </td>
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => onPrintChallan(req)}
+                              className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9] active:scale-[0.97]"
+                            >
+                              <Printer className="h-3 w-3" />
+                              Print
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -761,12 +1112,19 @@ export function RequisitionView({
         </div>
       ) : (
         <div className="space-y-6">
-          {/* Option 2: Return Received Entry Form */}
-          <section className="rounded-lg border border-[#E2E8F0] bg-white p-6">
-            <h2 className="text-sm font-semibold text-[#0F172A]">2. Return Received</h2>
-            <p className="mt-0.5 text-xs text-[#64748B]">
-              Log returned yarn cones for Store verification. Stock is credited back to today’s date once confirmed received.
-            </p>
+          {/* Option 2: Multi-order Return Received Entry Form */}
+          <section className="rounded-lg border border-[#E2E8F0] bg-white p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#0F172A]">2. Return Received</h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  Log up to {MAX_LINES_PER_CHALLAN} returned yarn orders under one Return Challan Number. Stock is credited back once confirmed received.
+                </p>
+              </div>
+              <span className="font-mono text-xs font-medium text-[#475569] tabular-nums whitespace-nowrap">
+                Orders: {rtnLines.length} / {MAX_LINES_PER_CHALLAN}
+              </span>
+            </div>
 
             <form onSubmit={handleSubmitReturn} className="mt-5 space-y-5">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -789,82 +1147,139 @@ export function RequisitionView({
                   />
                 </div>
                 <div>
-                  <label htmlFor="rtn-fabric" className="block text-xs font-medium text-[#334155]">
-                    Fabric Type <span className="text-[#B91C1C]">*</span>
+                  <label htmlFor="rtn-header-notes" className="block text-xs font-medium text-[#334155]">
+                    Return Challan Remarks (optional)
                   </label>
                   <input
-                    id="rtn-fabric"
+                    id="rtn-header-notes"
                     type="text"
-                    required
-                    value={rtnFabricType}
-                    onChange={(e) => setRtnFabricType(e.target.value)}
-                    placeholder="e.g. Rib 1x1 210 GSM"
+                    value={rtnHeaderNotes}
+                    onChange={(e) => setRtnHeaderNotes(e.target.value)}
+                    placeholder="Shared remarks for all return lines"
                     className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
                   />
                 </div>
               </div>
 
-              <DependentYarnFilters
-                idPrefix="rtn"
-                combinations={combinations}
-                availableOrders={availableOrders}
-                availableCounts={availableCounts}
-                availableSpinners={availableSpinners}
-                loadingOrder={loadingOrder}
-                onOrderSelected={onEnsureOrderLoaded}
-                value={rtnFilters}
-                onChange={setRtnFilters}
-                required
-                resetChildrenOnOrderClear
-              />
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div>
-                  <label htmlFor="rtn-reason" className="block text-xs font-medium text-[#334155]">
-                    Reason <span className="text-[#B91C1C]">*</span>
-                  </label>
-                  <select
-                    id="rtn-reason"
-                    value={rtnReason}
-                    onChange={(e) => setRtnReason(e.target.value as ReturnReason)}
-                    className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+              <div className="space-y-4">
+                {rtnLines.map((line, index) => (
+                  <div
+                    key={line.uid}
+                    className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC]/60 p-4 space-y-4"
                   >
-                    {RETURN_REASONS.map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="rtn-qty" className="block text-xs font-medium text-[#334155]">
-                    Return Qty (kg) <span className="text-[#B91C1C]">*</span>
-                  </label>
-                  <input
-                    id="rtn-qty"
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    required
-                    value={rtnQty}
-                    onChange={(e) => setRtnQty(e.target.value)}
-                    placeholder="0.00"
-                    className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-sm text-[#0F172A] tabular-nums focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="rtn-notes" className="block text-xs font-medium text-[#334155]">
-                    Remarks
-                  </label>
-                  <input
-                    id="rtn-notes"
-                    type="text"
-                    value={rtnNotes}
-                    onChange={(e) => setRtnNotes(e.target.value)}
-                    placeholder="Cone condition or batch notes"
-                    className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
-                  />
-                </div>
+                    <div className="flex items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2.5">
+                      <span className="text-xs font-semibold text-[#0F172A]">Order Line {index + 1}</span>
+                      {rtnLines.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => removeRtnLine(line.uid)}
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEF2F2] whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Remove
+                        </button>
+                      )}
+                    </div>
+
+                    <DependentYarnFilters
+                      idPrefix={`rtn-${line.uid}`}
+                      combinations={combinations}
+                      availableOrders={availableOrders}
+                      availableCounts={availableCounts}
+                      availableSpinners={availableSpinners}
+                      loadingOrder={loadingOrder}
+                      onOrderSelected={onEnsureOrderLoaded}
+                      value={line.filters}
+                      onChange={(next) => {
+                        updateRtnLine(line.uid, { filters: next });
+                        setRtnError(null);
+                      }}
+                      required
+                      resetChildrenOnOrderClear
+                    />
+
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                      <div>
+                        <label htmlFor={`rtn-fabric-${line.uid}`} className="block text-xs font-medium text-[#334155]">
+                          Fabric Type <span className="text-[#B91C1C]">*</span>
+                        </label>
+                        <input
+                          id={`rtn-fabric-${line.uid}`}
+                          type="text"
+                          required
+                          value={line.fabricType}
+                          onChange={(e) => updateRtnLine(line.uid, { fabricType: e.target.value })}
+                          placeholder="e.g. Rib 1x1 210 GSM"
+                          className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor={`rtn-reason-${line.uid}`} className="block text-xs font-medium text-[#334155]">
+                          Reason <span className="text-[#B91C1C]">*</span>
+                        </label>
+                        <select
+                          id={`rtn-reason-${line.uid}`}
+                          value={line.reason}
+                          onChange={(e) => updateRtnLine(line.uid, { reason: e.target.value as ReturnReason })}
+                          className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+                        >
+                          {RETURN_REASONS.map((r) => (
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor={`rtn-qty-${line.uid}`} className="block text-xs font-medium text-[#334155]">
+                          Return Qty (kg) <span className="text-[#B91C1C]">*</span>
+                        </label>
+                        <input
+                          id={`rtn-qty-${line.uid}`}
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          required
+                          value={line.returnQty}
+                          onChange={(e) => updateRtnLine(line.uid, { returnQty: e.target.value })}
+                          placeholder="0.00"
+                          className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-sm text-[#0F172A] tabular-nums focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor={`rtn-note-${line.uid}`} className="block text-xs font-medium text-[#334155]">
+                          Line Remark
+                        </label>
+                        <input
+                          id={`rtn-note-${line.uid}`}
+                          type="text"
+                          value={line.note}
+                          onChange={(e) => updateRtnLine(line.uid, { note: e.target.value })}
+                          placeholder="Cone condition or note"
+                          className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={addRtnLine}
+                  disabled={rtnLines.length >= MAX_LINES_PER_CHALLAN}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#1E3A5F] hover:bg-[#F1F5F9] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Another Order ({rtnLines.length}/{MAX_LINES_PER_CHALLAN})
+                </button>
+
+                {rtnLines.length >= MAX_LINES_PER_CHALLAN && (
+                  <span className="text-[11px] text-[#B45309]">
+                    Maximum {MAX_LINES_PER_CHALLAN} orders per return challan reached.
+                  </span>
+                )}
               </div>
 
               {rtnError && (
@@ -881,14 +1296,37 @@ export function RequisitionView({
                 </div>
               )}
 
-              <div className="flex justify-end border-t border-[#E2E8F0] pt-4">
-                <button
-                  type="submit"
-                  disabled={submittingRtn}
-                  className="rounded-md bg-[#1E3A5F] px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#162C49] disabled:opacity-50"
-                >
-                  {submittingRtn ? 'Saving Return...' : 'Submit Return Entry'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4">
+                <div className="text-xs text-[#475569] tabular-nums">
+                  Total Lines: <span className="font-mono font-semibold text-[#0F172A]">{rtnLines.length}</span>
+                  {' · '}Total Return Qty:{' '}
+                  <span className="font-mono font-semibold text-[#0F172A]">{formatQty(totalRtnDraftQty)} kg</span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRtnLines([makeRtnLine(allocUid())]);
+                      setRtnHeaderNotes('');
+                      setRtnError(null);
+                    }}
+                    className="rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#334155] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                  >
+                    Clear All
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submittingRtn}
+                    className="rounded-md bg-[#1E3A5F] px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#162C49] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {submittingRtn
+                      ? 'Saving Return...'
+                      : rtnLines.length > 1
+                      ? `Submit Return (${rtnLines.length} Orders)`
+                      : 'Submit Return Entry'}
+                  </button>
+                </div>
               </div>
             </form>
           </section>
@@ -944,12 +1382,18 @@ export function RequisitionView({
                     </tr>
                   ) : (
                     returnRows.map((row) => {
-                      const draft = receivedDrafts[row.return_no] ?? { qty: String(row.return_qty), note: '' };
-                      const isBusy = confirmingReturnNo === row.return_no;
+                      const draft = receivedDrafts[row.id] ?? { qty: String(row.return_qty), note: '' };
+                      const isBusy = confirmingReturnId === row.id;
+                      const totalLines = returnTotals.get(row.return_no) ?? 1;
                       return (
                         <tr key={row.id} className="hover:bg-[#F8FAFC]">
                           <td className="px-4 py-2.5 font-mono font-medium text-[#0F172A] whitespace-nowrap">
-                            {row.return_no}
+                            <div>{row.return_no}</div>
+                            {totalLines > 1 && (
+                              <div className="text-[10px] font-normal text-[#64748B] tabular-nums">
+                                Line {row.line_no ?? 1}/{totalLines}
+                              </div>
+                            )}
                           </td>
                           <td className="px-4 py-2.5 font-mono text-[#475569] tabular-nums whitespace-nowrap">
                             {row.return_date}
@@ -979,12 +1423,12 @@ export function RequisitionView({
                                   type="number"
                                   step="0.01"
                                   min="0.01"
-                                  aria-label={`Received qty for ${row.return_no}`}
+                                  aria-label={`Received qty for ${row.return_no} line ${row.line_no ?? 1}`}
                                   value={draft.qty}
                                   onChange={(e) =>
                                     setReceivedDrafts((prev) => ({
                                       ...prev,
-                                      [row.return_no]: { ...draft, qty: e.target.value },
+                                      [row.id]: { ...draft, qty: e.target.value },
                                     }))
                                   }
                                   className="w-20 rounded border border-[#CBD5E1] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#1E3A5F] focus:outline-none"
@@ -992,12 +1436,12 @@ export function RequisitionView({
                                 <input
                                   type="text"
                                   placeholder="Note"
-                                  aria-label={`Receipt note for ${row.return_no}`}
+                                  aria-label={`Receipt note for ${row.return_no} line ${row.line_no ?? 1}`}
                                   value={draft.note}
                                   onChange={(e) =>
                                     setReceivedDrafts((prev) => ({
                                       ...prev,
-                                      [row.return_no]: { ...draft, note: e.target.value },
+                                      [row.id]: { ...draft, note: e.target.value },
                                     }))
                                   }
                                   className="w-24 rounded border border-[#CBD5E1] px-2 py-1 text-xs focus:border-[#1E3A5F] focus:outline-none"
@@ -1012,9 +1456,8 @@ export function RequisitionView({
                                 </button>
                               </div>
                             ) : (
-                              <span className="font-mono text-[11px] text-[#475569] tabular-nums">
+                              <span className="text-[11px] text-[#64748B] font-mono tabular-nums">
                                 {formatQty(row.received_qty)} kg · {row.received_by}
-                                {row.received_date ? ` (${row.received_date})` : ''}
                               </span>
                             )}
                           </td>

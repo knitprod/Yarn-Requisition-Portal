@@ -34,8 +34,8 @@ export function StoreIssueView({
   });
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
-  const [busyChallan, setBusyChallan] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, { qty: string; note: string }>>({});
+  const [busyRowId, setBusyRowId] = useState<number | null>(null);
+  const [drafts, setDrafts] = useState<Record<number, { qty: string; note: string }>>({});
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const todayDhaka = getDhakaToday();
 
@@ -56,8 +56,8 @@ export function StoreIssueView({
       setDrafts((prev) => {
         const next = { ...prev };
         for (const r of list) {
-          if (r.status === 'Approved' && !next[r.challan_no]) {
-            next[r.challan_no] = { qty: String(r.required_qty), note: '' };
+          if (r.status === 'Approved' && !next[r.id]) {
+            next[r.id] = { qty: String(r.required_qty), note: '' };
           }
         }
         return next;
@@ -75,6 +75,14 @@ export function StoreIssueView({
 
   const readyCount = useMemo(() => rows.filter((r) => r.status === 'Approved').length, [rows]);
   const issuedCount = useMemo(() => rows.filter((r) => r.status === 'Issued').length, [rows]);
+
+  const challanTotals = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of rows) {
+      map.set(r.challan_no, (map.get(r.challan_no) ?? 0) + 1);
+    }
+    return map;
+  }, [rows]);
 
   const { orderSuggestions, countSuggestions, fabricSuggestions } = useMemo(() => {
     const orders = new Set<string>();
@@ -125,10 +133,10 @@ export function StoreIssueView({
   }
 
   async function handleSetIssued(row: RequisitionRow) {
-    const draft = drafts[row.challan_no] ?? { qty: String(row.required_qty), note: '' };
+    const draft = drafts[row.id] ?? { qty: String(row.required_qty), note: '' };
     const issuedNum = Number.parseFloat(draft.qty);
     if (!Number.isFinite(issuedNum) || issuedNum <= 0) {
-      setMessage({ type: 'err', text: `Enter a valid Issued Qty greater than 0 for ${row.challan_no}.` });
+      setMessage({ type: 'err', text: `Enter a valid Issued Qty greater than 0 for ${row.challan_no} (${row.allocated_order_wa}).` });
       return;
     }
 
@@ -136,15 +144,14 @@ export function StoreIssueView({
     const reqQty = Number(row.required_qty);
     const excessPreview = issuedNum > reqQty ? Math.round((issuedNum - reqQty) * 100) / 100 : 0;
 
-    // Instant optimistic update while atomic DB RPC deducts today's stock_summary row
-    setBusyChallan(row.challan_no);
+    setBusyRowId(row.id);
     setMessage({
       type: 'ok',
-      text: `${row.challan_no} marked Issued (${formatQty(issuedNum)} kg) — syncing database...`,
+      text: `${row.challan_no} (${row.allocated_order_wa}) marked Issued (${formatQty(issuedNum)} kg) — syncing database...`,
     });
     setRows((curr) =>
       curr.map((r) =>
-        r.challan_no === row.challan_no
+        r.id === row.id
           ? {
               ...r,
               status: 'Issued',
@@ -164,6 +171,7 @@ export function StoreIssueView({
         p_store_user: currentUser.user_name,
         p_issued_qty: issuedNum,
         p_note: draft.note.trim(),
+        p_id: row.id,
       });
       if (error) throw error;
 
@@ -172,15 +180,14 @@ export function StoreIssueView({
 
       setMessage({
         type: 'ok',
-        text: `${row.challan_no} marked Issued (${formatQty(issuedNum)} kg). Deducted from ${info?.stock_date ?? todayDhaka} stock${excess > 0 ? ` · Excess recorded: ${formatQty(excess)} kg` : ''}.`,
+        text: `${row.challan_no} (${row.allocated_order_wa}) marked Issued (${formatQty(issuedNum)} kg). Deducted from ${info?.stock_date ?? todayDhaka} stock${excess > 0 ? ` · Excess recorded: ${formatQty(excess)} kg` : ''}.`,
       });
     } catch (err) {
-      // Roll back optimistic state if DB rejected
       setRows(prevRows);
       onPatchCombination(row, { stockDelta: issuedNum, queuedDelta: reqQty });
       setMessage({ type: 'err', text: `[Issue ${row.challan_no}] ${extractSupabaseError(err, `Failed to issue ${row.challan_no}.`)}` });
     } finally {
-      setBusyChallan(null);
+      setBusyRowId(null);
     }
   }
 
@@ -272,18 +279,24 @@ export function StoreIssueView({
                 </tr>
               ) : (
                 filtered.map((row) => {
-                  const draft = drafts[row.challan_no] ?? { qty: String(row.required_qty), note: '' };
+                  const draft = drafts[row.id] ?? { qty: String(row.required_qty), note: '' };
                   const parsedIssued = Number.parseFloat(draft.qty);
                   const excessPreview =
                     Number.isFinite(parsedIssued) && parsedIssued > Number(row.required_qty)
                       ? Math.round((parsedIssued - Number(row.required_qty)) * 100) / 100
                       : 0;
-                  const isBusy = busyChallan === row.challan_no;
+                  const isBusy = busyRowId === row.id;
+                  const totalLines = challanTotals.get(row.challan_no) ?? 1;
 
                   return (
                     <tr key={row.id} className="hover:bg-[#F8FAFC]">
                       <td className="px-4 py-2.5 font-mono font-medium text-[#0F172A] whitespace-nowrap">
-                        {row.challan_no}
+                        <div>{row.challan_no}</div>
+                        {totalLines > 1 && (
+                          <div className="text-[10px] font-normal text-[#64748B] tabular-nums">
+                            Line {row.line_no ?? 1}/{totalLines}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 font-mono text-[#475569] tabular-nums whitespace-nowrap">
                         {row.created_date}
@@ -312,12 +325,12 @@ export function StoreIssueView({
                               type="number"
                               step="0.01"
                               min="0.01"
-                              aria-label={`Issued qty for ${row.challan_no}`}
+                              aria-label={`Issued qty for ${row.challan_no} line ${row.line_no ?? 1}`}
                               value={draft.qty}
                               onChange={(e) =>
                                 setDrafts((prev) => ({
                                   ...prev,
-                                  [row.challan_no]: { ...draft, qty: e.target.value },
+                                  [row.id]: { ...draft, qty: e.target.value },
                                 }))
                               }
                               className="w-24 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-right font-mono text-xs font-medium text-[#0F172A] tabular-nums focus:border-[#1E3A5F] focus:outline-none"
@@ -356,12 +369,12 @@ export function StoreIssueView({
                               <input
                                 type="text"
                                 placeholder="Store note"
-                                aria-label={`Store note for ${row.challan_no}`}
+                                aria-label={`Store note for ${row.challan_no} line ${row.line_no ?? 1}`}
                                 value={draft.note}
                                 onChange={(e) =>
                                   setDrafts((prev) => ({
                                     ...prev,
-                                    [row.challan_no]: { ...draft, note: e.target.value },
+                                    [row.id]: { ...draft, note: e.target.value },
                                   }))
                                 }
                                 className="w-24 rounded border border-[#CBD5E1] px-2 py-1 text-xs focus:border-[#1E3A5F] focus:outline-none"

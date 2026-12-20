@@ -70,9 +70,12 @@ export interface StockCombination {
   upload_date: string;
 }
 
+export const MAX_LINES_PER_CHALLAN = 10;
+
 export interface RequisitionRow {
   id: number;
   challan_no: string;
+  line_no?: number;
   created_date: string;
   requester_name: string;
   assigned_unit: string;
@@ -94,6 +97,7 @@ export interface RequisitionRow {
 export interface ReturnRow {
   id: number;
   return_no: string;
+  line_no?: number;
   return_date: string;
   returned_by: string;
   assigned_unit: string;
