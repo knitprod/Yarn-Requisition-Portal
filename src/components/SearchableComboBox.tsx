@@ -40,7 +40,7 @@ export function SearchableComboBox({
   }, [value]);
 
   useEffect(() => {
-    function handleOutside(e: MouseEvent) {
+    function handleOutside(e: PointerEvent) {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
         if (!allowCustomValue) {
@@ -50,8 +50,8 @@ export function SearchableComboBox({
         }
       }
     }
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
   }, [allowCustomValue, onChange, query, value]);
 
   const filtered = useMemo(() => {
@@ -134,6 +134,7 @@ export function SearchableComboBox({
           ref={inputRef}
           id={id}
           type="text"
+          enterKeyHint="search"
           value={query}
           disabled={disabled}
           autoComplete="off"
@@ -180,8 +181,12 @@ export function SearchableComboBox({
             type="button"
             disabled={disabled}
             onClick={() => {
-              if (!isOpen) inputRef.current?.focus();
-              setIsOpen((prev) => !prev);
+              if (isOpen) {
+                setIsOpen(false);
+              } else {
+                setIsOpen(true);
+                inputRef.current?.focus();
+              }
             }}
             aria-label={`Toggle ${label} options`}
             className="flex h-7 w-7 items-center justify-center rounded text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A] transition-colors disabled:opacity-50"
@@ -207,12 +212,9 @@ export function SearchableComboBox({
                   key={opt}
                   role="option"
                   aria-selected={isSelected}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    handleSelect(opt);
-                  }}
+                  onClick={() => handleSelect(opt)}
                   onMouseEnter={() => setHighlightIdx(idx)}
-                  className={`flex cursor-pointer items-center justify-between px-3 py-1.5 text-sm transition-colors ${
+                  className={`flex cursor-pointer items-center justify-between px-3 py-2.5 sm:py-1.5 text-sm transition-colors ${
                     mono ? 'font-mono' : ''
                   } ${
                     isSelected

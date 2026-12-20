@@ -21,6 +21,17 @@ function fastCompare(a: string, b: string): number {
   return 0;
 }
 
+function fastOrderCompare(a: string, b: string): number {
+  const al = a.trim().toLowerCase();
+  const bl = b.trim().toLowerCase();
+  const aBlank = al === '(blank)' || al === 'blank';
+  const bBlank = bl === '(blank)' || bl === 'blank';
+  if (aBlank !== bBlank) return aBlank ? 1 : -1;
+  if (al < bl) return -1;
+  if (al > bl) return 1;
+  return 0;
+}
+
 function matchesNorm(rowVal: string, targetLower: string): boolean {
   if (!targetLower) return true;
   return rowVal.trim().toLowerCase() === targetLower;
@@ -78,7 +89,7 @@ export function DependentYarnFilters({
     }
 
     return {
-      orderOptions: Array.from(orders.values()).sort(fastCompare),
+      orderOptions: Array.from(orders.values()).sort(fastOrderCompare),
       countOptions: Array.from(counts.values()).sort(fastCompare),
       lotOptions: Array.from(lots.values()).sort(fastCompare),
       spinnerOptions: Array.from(spinners.values()).sort(fastCompare),

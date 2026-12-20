@@ -30,7 +30,7 @@ interface NavItem {
   key: ActiveRouteKey;
   label: string;
   icon: typeof FileSpreadsheet;
-  adminOnly?: boolean;
+  rootAdminOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -39,12 +39,104 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'approvals', label: 'Approvals', icon: CheckSquare },
   { key: 'store', label: 'Store Issue', icon: PackageCheck },
   { key: 'admin', label: 'Admin Panel', icon: Shield },
-  { key: 'db_status', label: 'DB Status', icon: Activity, adminOnly: true },
+  { key: 'db_status', label: 'DB Status', icon: Activity, rootAdminOnly: true },
 ];
 
+function isBlankOrder(val: string): boolean {
+  const t = val.trim().toLowerCase();
+  return t === '' || t === '(blank)' || t === 'blank';
+}
+
+function isLikelyTruncatedCache(items: StockCombination[]): boolean {
+  if (items.length === 0) return true;
+  if (items.length === 1000) return true;
+  // Detect old bug where PostgREST's 1000-row cap filled cache exclusively with (blank) rows
+  return items.every((c) => isBlankOrder(c.allocated_order_wa));
+}
+
+interface CombosJsonPayload {
+  active_date?: string | null;
+  total_count?: number;
+  truncated?: boolean;
+  rows?: unknown[];
+}
+
+const SESSION_STORAGE_KEY = 'yarn_portal_session_v1';
+
+interface StoredSession {
+  user: AppUser;
+  activeTab: ActiveRouteKey;
+}
+
+function readStoredSession(): StoredSession | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredSession>;
+    if (!parsed?.user?.user_id || !parsed.user.user_name) return null;
+    const validTabs = new Set<ActiveRouteKey>(NAV_ITEMS.map((n) => n.key));
+    const user = parsed.user;
+    const isAdminUser = (user.user_id ?? '').trim().toLowerCase() === 'admin';
+    const perms = new Set(Array.isArray(user.permissions) ? user.permissions : []);
+    let tab: ActiveRouteKey =
+      parsed.activeTab && validTabs.has(parsed.activeTab) ? parsed.activeTab : 'summary';
+    if (tab === 'db_status' && !isAdminUser) tab = 'summary';
+    if (tab !== 'db_status' && perms.size > 0 && !perms.has(tab)) {
+      const firstAllowed = NAV_ITEMS.find((item) => !item.rootAdminOnly && perms.has(item.key as ModuleKey));
+      tab = firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+    }
+    return {
+      user: {
+        id: String(user.id ?? ''),
+        user_id: String(user.user_id),
+        user_name: String(user.user_name),
+        designation: String(user.designation ?? ''),
+        assigned_unit: String(user.assigned_unit ?? ''),
+        user_type: user.user_type ?? 'Requester',
+        phone_number: String(user.phone_number ?? ''),
+        status: user.status ?? 'Active',
+        permissions: Array.isArray(user.permissions) ? user.permissions : [],
+        created_at: String(user.created_at ?? ''),
+      },
+      activeTab: tab,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSession(user: AppUser, activeTab: ActiveRouteKey) {
+  try {
+    const safeUser: AppUser = {
+      id: user.id,
+      user_id: user.user_id,
+      user_name: user.user_name,
+      designation: user.designation,
+      assigned_unit: user.assigned_unit,
+      user_type: user.user_type,
+      phone_number: user.phone_number,
+      status: user.status,
+      permissions: user.permissions,
+      created_at: user.created_at,
+    };
+    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ user: safeUser, activeTab }));
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
+
+function clearStoredSession() {
+  try {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
-  const [activeTab, setActiveTab] = useState<ActiveRouteKey>('summary');
+  const [initialSession] = useState<StoredSession | null>(() => readStoredSession());
+  const [currentUser, setCurrentUser] = useState<AppUser | null>(initialSession?.user ?? null);
+  const [activeTab, setActiveTab] = useState<ActiveRouteKey>(initialSession?.activeTab ?? 'summary');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Browser-cached stock combinations (IndexedDB + React memory) to eliminate repeated DB egress
@@ -60,156 +152,212 @@ export default function App() {
 
   const todayDhaka = getDhakaToday();
 
-  const isAdmin = currentUser?.user_type === 'Admin';
+  const isRootAdmin = (currentUser?.user_id ?? '').trim().toLowerCase() === 'admin';
 
   const authorizedNav = useMemo(() => {
     if (!currentUser) return [];
     const perms = new Set(currentUser.permissions ?? []);
+    const isAdminUser = (currentUser.user_id ?? '').trim().toLowerCase() === 'admin';
     return NAV_ITEMS.filter((item) => {
-      if (item.adminOnly) return currentUser.user_type === 'Admin';
+      if (item.rootAdminOnly) return isAdminUser;
       return perms.has(item.key as ModuleKey);
     });
   }, [currentUser]);
 
+  const currentUserId = currentUser?.user_id ?? null;
+
   const refreshStockMeta = useCallback(
     async (includeAllDates = false, forceNetwork = false) => {
-      if (!currentUser) return;
+      if (!currentUserId) return;
       setMetaError(null);
       setIncludeAllCached(includeAllDates);
 
       // 1. Check browser IndexedDB cache first unless user explicitly requested a network sync
       if (!forceNetwork) {
         const cached = await readStockCache(includeAllDates);
-        if (cached && cached.combinations.length > 0) {
+        if (cached && cached.combinations.length > 0 && !isLikelyTruncatedCache(cached.combinations)) {
           setCombinations(cached.combinations);
           setActiveStockDate(cached.activeStockDate);
           setCacheUpdatedAt(cached.updatedAt);
           setCacheSource('indexeddb');
-          return;
+
+          // Tiny ~20-byte check so non-admin users automatically receive new uploads from other devices
+          try {
+            const client = requireSupabase();
+            const dateRes = await client.rpc('get_active_stock_date');
+            const latestDate = !dateRes.error && dateRes.data ? String(dateRes.data) : null;
+            if (!latestDate || latestDate === cached.activeStockDate) {
+              return;
+            }
+          } catch {
+            // Stay on cached data if offline or check fails transiently
+            return;
+          }
         }
       }
 
-      // 2. Fetch from Supabase only when cache is empty or user clicks Refresh/Sync
+      // 2. Fetch from Supabase only when cache is empty/stale or user clicks Refresh/Sync
       try {
         const client = requireSupabase();
-        const dateRes = await client.rpc('get_active_stock_date');
-        let resolvedDate: string | null = dateRes.error ? null : dateRes.data ? String(dateRes.data) : null;
+        let resolvedDate: string | null = null;
+        let finalCombos: StockCombination[] = [];
+        let truncatedNotice: string | null = null;
 
-        if (!resolvedDate) {
-          const latestRes = await client
-            .from('stock_summary')
-            .select('upload_date')
-            .order('upload_date', { ascending: false })
-            .limit(1);
-          if (latestRes.data && latestRes.data.length > 0) {
-            resolvedDate = String(latestRes.data[0].upload_date);
-          }
-        }
-        setActiveStockDate(resolvedDate);
-
-        const combosRes = await client.rpc('get_stock_combinations', {
+        // Primary path: single-row JSONB RPC bypasses Supabase PostgREST's default 1,000-row cap
+        const jsonRes = await client.rpc('get_stock_combinations_json', {
           p_include_all_dates: includeAllDates,
         });
 
-        let finalCombos: StockCombination[] = [];
-
-        if (!combosRes.error) {
-          finalCombos = ((combosRes.data as StockCombination[]) ?? []).map((row) => ({
-            ...row,
-            stock_qty: Number(row.stock_qty ?? 0),
-            queued_qty: Number(row.queued_qty ?? 0),
-            max_qty: Number(row.max_qty ?? 0),
-          }));
+        if (!jsonRes.error && jsonRes.data && typeof jsonRes.data === 'object') {
+          const payload = jsonRes.data as CombosJsonPayload;
+          resolvedDate = payload.active_date ? String(payload.active_date) : null;
+          const rawRows = Array.isArray(payload.rows) ? payload.rows : [];
+          finalCombos = rawRows
+            .filter((entry): entry is unknown[] => Array.isArray(entry))
+            .map((tuple) => {
+              const sQty = Math.round(Number(tuple[4] ?? 0) * 100) / 100;
+              const qQty = Math.round(Number(tuple[5] ?? 0) * 100) / 100;
+              return {
+                allocated_order_wa: String(tuple[0] ?? ''),
+                physical_count: String(tuple[1] ?? ''),
+                physical_lot: String(tuple[2] ?? ''),
+                spinner: String(tuple[3] ?? ''),
+                stock_qty: sQty,
+                queued_qty: qQty,
+                max_qty: Math.max(Math.round((sQty - qQty) * 100) / 100, 0),
+                upload_date: String(tuple[6] ?? resolvedDate ?? ''),
+              };
+            });
+          if (payload.truncated) {
+            truncatedNotice = `Loaded first ${finalCombos.length.toLocaleString()} of ${Number(payload.total_count ?? finalCombos.length).toLocaleString()} yarn combinations.`;
+          }
         } else {
-          const isTimeout =
-            combosRes.error.code === '57014' || /statement timeout/i.test(combosRes.error.message || '');
-          if (!isTimeout || !resolvedDate) throw combosRes.error;
+          // Legacy fallback when get_stock_combinations_json has not been run in Supabase yet
+          const dateRes = await client.rpc('get_active_stock_date');
+          resolvedDate = dateRes.error ? null : dateRes.data ? String(dateRes.data) : null;
 
-          const reqRes = await client
-            .from('requisitions')
-            .select('allocated_order_wa, physical_count, physical_lot, spinner, required_qty')
-            .in('status', ['Pending Approval', 'Approved']);
-
-          const queueMap = new Map<string, number>();
-          if (!reqRes.error && Array.isArray(reqRes.data)) {
-            for (const r of reqRes.data) {
-              const k = [
-                String(r.allocated_order_wa ?? '').trim().toLowerCase(),
-                String(r.physical_count ?? '').trim().toLowerCase(),
-                String(r.physical_lot ?? '').trim().toLowerCase(),
-                String(r.spinner ?? '').trim().toLowerCase(),
-              ].join('|');
-              queueMap.set(k, (queueMap.get(k) ?? 0) + Number(r.required_qty ?? 0));
+          if (!resolvedDate) {
+            const latestRes = await client
+              .from('stock_summary')
+              .select('upload_date')
+              .order('upload_date', { ascending: false })
+              .limit(1);
+            if (latestRes.data && latestRes.data.length > 0) {
+              resolvedDate = String(latestRes.data[0].upload_date);
             }
           }
 
-          const aggMap = new Map<string, StockCombination>();
-          let lastId = 0;
-          const BATCH = 1000;
-          const MAX_BATCHES = 30;
+          // Exclude literal "(blank)" first so PostgREST's 1,000-row cap never hides real orders
+          const combosRes = await client
+            .rpc('get_stock_combinations', { p_include_all_dates: includeAllDates })
+            .neq('allocated_order_wa', '(blank)');
 
-          for (let b = 0; b < MAX_BATCHES; b++) {
-            let q = client
-              .from('stock_summary')
-              .select('id, upload_date, allocated_order_wa, physical_count, physical_lot, spinner, stock_qty')
-              .gt('id', lastId)
-              .order('id', { ascending: true })
-              .limit(BATCH);
+          if (!combosRes.error) {
+            const fetched = ((combosRes.data as StockCombination[]) ?? []).map((row) => ({
+              ...row,
+              stock_qty: Number(row.stock_qty ?? 0),
+              queued_qty: Number(row.queued_qty ?? 0),
+              max_qty: Number(row.max_qty ?? 0),
+            }));
+            finalCombos = fetched;
+            if (fetched.length >= 1000) {
+              truncatedNotice =
+                'Dropdown list hit Supabase’s 1,000-row API limit. Re-run the updated supabase_schema.sql in Supabase SQL Editor (adds get_stock_combinations_json) and tap Refresh to load every order number.';
+            }
+          } else {
+            const isTimeout =
+              combosRes.error.code === '57014' || /statement timeout/i.test(combosRes.error.message || '');
+            if (!isTimeout || !resolvedDate) throw combosRes.error;
 
-            if (!includeAllDates) q = q.eq('upload_date', resolvedDate);
+            const reqRes = await client
+              .from('requisitions')
+              .select('allocated_order_wa, physical_count, physical_lot, spinner, required_qty')
+              .in('status', ['Pending Approval', 'Approved']);
 
-            const { data: pageData, error: pageErr } = await q;
-            if (pageErr) throw pageErr;
-            if (!pageData || pageData.length === 0) break;
-
-            for (const row of pageData) {
-              const order = String(row.allocated_order_wa ?? '').trim();
-              if (!order) continue;
-              const count = String(row.physical_count ?? '').trim();
-              const lot = String(row.physical_lot ?? '').trim();
-              const spinner = String(row.spinner ?? '').trim();
-              const key = `${order.toLowerCase()}|${count.toLowerCase()}|${lot.toLowerCase()}|${spinner.toLowerCase()}`;
-              const existing = aggMap.get(key);
-              if (existing) {
-                existing.stock_qty += Number(row.stock_qty ?? 0);
-                if (String(row.upload_date) > existing.upload_date) {
-                  existing.upload_date = String(row.upload_date);
-                }
-              } else {
-                aggMap.set(key, {
-                  allocated_order_wa: order,
-                  physical_count: count,
-                  physical_lot: lot,
-                  spinner,
-                  stock_qty: Number(row.stock_qty ?? 0),
-                  queued_qty: 0,
-                  max_qty: 0,
-                  upload_date: String(row.upload_date ?? resolvedDate),
-                });
+            const queueMap = new Map<string, number>();
+            if (!reqRes.error && Array.isArray(reqRes.data)) {
+              for (const r of reqRes.data) {
+                const k = [
+                  String(r.allocated_order_wa ?? '').trim().toLowerCase(),
+                  String(r.physical_count ?? '').trim().toLowerCase(),
+                  String(r.physical_lot ?? '').trim().toLowerCase(),
+                  String(r.spinner ?? '').trim().toLowerCase(),
+                ].join('|');
+                queueMap.set(k, (queueMap.get(k) ?? 0) + Number(r.required_qty ?? 0));
               }
             }
 
-            lastId = Number(pageData[pageData.length - 1].id);
-            if (pageData.length < BATCH) break;
-          }
+            const aggMap = new Map<string, StockCombination>();
+            let lastId = 0;
+            const BATCH = 1000;
+            const MAX_BATCHES = 30;
 
-          finalCombos = Array.from(aggMap.values()).map((c) => {
-            const k = `${c.allocated_order_wa.toLowerCase()}|${c.physical_count.toLowerCase()}|${c.physical_lot.toLowerCase()}|${c.spinner.toLowerCase()}`;
-            const qQty = Math.round((queueMap.get(k) ?? 0) * 100) / 100;
-            const sQty = Math.round(c.stock_qty * 100) / 100;
-            return {
-              ...c,
-              stock_qty: sQty,
-              queued_qty: qQty,
-              max_qty: Math.max(Math.round((sQty - qQty) * 100) / 100, 0),
-            };
-          });
+            for (let b = 0; b < MAX_BATCHES; b++) {
+              let q = client
+                .from('stock_summary')
+                .select('id, upload_date, allocated_order_wa, physical_count, physical_lot, spinner, stock_qty')
+                .neq('allocated_order_wa', '(blank)')
+                .gt('id', lastId)
+                .order('id', { ascending: true })
+                .limit(BATCH);
+
+              if (!includeAllDates) q = q.eq('upload_date', resolvedDate);
+
+              const { data: pageData, error: pageErr } = await q;
+              if (pageErr) throw pageErr;
+              if (!pageData || pageData.length === 0) break;
+
+              for (const row of pageData) {
+                const order = String(row.allocated_order_wa ?? '').trim();
+                if (!order) continue;
+                const count = String(row.physical_count ?? '').trim();
+                const lot = String(row.physical_lot ?? '').trim();
+                const spinner = String(row.spinner ?? '').trim();
+                const key = `${order.toLowerCase()}|${count.toLowerCase()}|${lot.toLowerCase()}|${spinner.toLowerCase()}`;
+                const existing = aggMap.get(key);
+                if (existing) {
+                  existing.stock_qty += Number(row.stock_qty ?? 0);
+                  if (String(row.upload_date) > existing.upload_date) {
+                    existing.upload_date = String(row.upload_date);
+                  }
+                } else {
+                  aggMap.set(key, {
+                    allocated_order_wa: order,
+                    physical_count: count,
+                    physical_lot: lot,
+                    spinner,
+                    stock_qty: Number(row.stock_qty ?? 0),
+                    queued_qty: 0,
+                    max_qty: 0,
+                    upload_date: String(row.upload_date ?? resolvedDate),
+                  });
+                }
+              }
+
+              lastId = Number(pageData[pageData.length - 1].id);
+              if (pageData.length < BATCH) break;
+            }
+
+            finalCombos = Array.from(aggMap.values()).map((c) => {
+              const k = `${c.allocated_order_wa.toLowerCase()}|${c.physical_count.toLowerCase()}|${c.physical_lot.toLowerCase()}|${c.spinner.toLowerCase()}`;
+              const qQty = Math.round((queueMap.get(k) ?? 0) * 100) / 100;
+              const sQty = Math.round(c.stock_qty * 100) / 100;
+              return {
+                ...c,
+                stock_qty: sQty,
+                queued_qty: qQty,
+                max_qty: Math.max(Math.round((sQty - qQty) * 100) / 100, 0),
+              };
+            });
+          }
         }
 
+        setActiveStockDate(resolvedDate);
         const nowIso = new Date().toISOString();
         setCombinations(finalCombos);
         setCacheUpdatedAt(nowIso);
         setCacheSource('database');
+        if (truncatedNotice) setMetaError(truncatedNotice);
 
         await writeStockCache({
           activeStockDate: resolvedDate,
@@ -221,7 +369,7 @@ export default function App() {
         setMetaError(`[Load stock filter index] ${extractSupabaseError(err, 'Unable to load stock combination index.')}`);
       }
     },
-    [currentUser]
+    [currentUserId]
   );
 
   // Rebuild dropdown cache straight from newly uploaded Excel/CSV rows (ZERO DB download egress!)
@@ -356,31 +504,99 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUserId) return;
     void refreshStockMeta(false, false);
-  }, [currentUser, refreshStockMeta]);
+  }, [currentUserId, refreshStockMeta]);
+
+  // Persist non-sensitive session profile and current tab across browser refreshes
+  useEffect(() => {
+    if (!currentUser) return;
+    writeStoredSession(currentUser, activeTab);
+  }, [currentUser, activeTab]);
+
+  // Silently verify restored session account is still Active & sync any role/permission updates
+  useEffect(() => {
+    if (!initialSession?.user.user_id) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const client = requireSupabase();
+        const { data, error } = await client
+          .from('app_users')
+          .select('id, user_id, user_name, designation, assigned_unit, user_type, phone_number, status, permissions, created_at')
+          .eq('user_id', initialSession.user.user_id)
+          .maybeSingle();
+        if (cancelled || error) return;
+        if (!data || data.status !== 'Active') {
+          clearStoredSession();
+          setCurrentUser(null);
+          return;
+        }
+        const refreshed: AppUser = {
+          id: String(data.id ?? ''),
+          user_id: String(data.user_id),
+          user_name: String(data.user_name ?? data.user_id),
+          designation: String(data.designation ?? ''),
+          assigned_unit: String(data.assigned_unit ?? ''),
+          user_type: (data.user_type as AppUser['user_type']) ?? 'Requester',
+          phone_number: String(data.phone_number ?? ''),
+          status: 'Active',
+          permissions: Array.isArray(data.permissions) ? (data.permissions as ModuleKey[]) : [],
+          created_at: String(data.created_at ?? ''),
+        };
+        setCurrentUser(refreshed);
+        const isAdminUser = refreshed.user_id.trim().toLowerCase() === 'admin';
+        const perms = new Set(refreshed.permissions);
+        setActiveTab((prevTab) => {
+          if (prevTab === 'db_status' && isAdminUser) return prevTab;
+          if (prevTab !== 'db_status' && perms.has(prevTab)) return prevTab;
+          const firstAllowed = NAV_ITEMS.find(
+            (item) => !item.rootAdminOnly && perms.has(item.key as ModuleKey)
+          );
+          return firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+        });
+      } catch {
+        // Keep restored session on transient network failure
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialSession]);
 
   function handleLoginSuccess(user: AppUser) {
     setCurrentUser(user);
+    const isAdminUser = (user.user_id ?? '').trim().toLowerCase() === 'admin';
     const firstAllowed = NAV_ITEMS.find(
-      (item) => !item.adminOnly && (user.permissions ?? []).includes(item.key as ModuleKey)
+      (item) => !item.rootAdminOnly && (user.permissions ?? []).includes(item.key as ModuleKey)
     );
-    setActiveTab(firstAllowed?.key ?? (user.user_type === 'Admin' ? 'db_status' : 'summary'));
+    const nextTab = firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+    setActiveTab(nextTab);
+    writeStoredSession(user, nextTab);
   }
 
   function handleCurrentUserUpdated(updated: AppUser) {
     setCurrentUser(updated);
-    if (activeTab === 'db_status' && updated.user_type === 'Admin') return;
+    const isAdminUser = (updated.user_id ?? '').trim().toLowerCase() === 'admin';
+    if (activeTab === 'db_status' && isAdminUser) {
+      writeStoredSession(updated, activeTab);
+      return;
+    }
     const perms = new Set(updated.permissions ?? []);
     if (activeTab === 'db_status' || !perms.has(activeTab)) {
       const firstAllowed = NAV_ITEMS.find(
-        (item) => !item.adminOnly && perms.has(item.key as ModuleKey)
+        (item) => !item.rootAdminOnly && perms.has(item.key as ModuleKey)
       );
-      setActiveTab(firstAllowed?.key ?? (updated.user_type === 'Admin' ? 'db_status' : 'summary'));
+      const nextTab = firstAllowed?.key ?? (isAdminUser ? 'db_status' : 'summary');
+      setActiveTab(nextTab);
+      writeStoredSession(updated, nextTab);
+    } else {
+      writeStoredSession(updated, activeTab);
     }
   }
 
   function handleLogout() {
+    clearStoredSession();
     setCurrentUser(null);
     setPrintingChallan(null);
     setMetaError(null);
@@ -564,6 +780,7 @@ export default function App() {
                   currentUser={currentUser}
                   combinations={combinations}
                   activeStockDate={activeStockDate}
+                  onRefreshDropdowns={() => refreshStockMeta(includeAllCached, true)}
                   onPatchCombination={handlePatchCombination}
                   onPrintChallan={setPrintingChallan}
                 />
@@ -586,7 +803,7 @@ export default function App() {
                   currentUser={currentUser}
                   onCurrentUserUpdated={handleCurrentUserUpdated}
                 />
-              ) : activeTab === 'db_status' && isAdmin ? (
+              ) : activeTab === 'db_status' && isRootAdmin ? (
                 <DatabaseStatusView
                   cachedCount={combinations.length}
                   activeStockDate={activeStockDate}

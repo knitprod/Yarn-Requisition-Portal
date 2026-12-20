@@ -317,7 +317,9 @@ BEGIN
      AND lower(a.physical_count) = q.k_count
      AND lower(a.physical_lot) = q.k_lot
      AND lower(a.spinner) = q.k_spinner
-    ORDER BY a.allocated_order_wa, a.physical_count, a.physical_lot, a.spinner;
+    ORDER BY
+      CASE WHEN lower(trim(a.allocated_order_wa)) IN ('(blank)', 'blank') THEN 1 ELSE 0 END,
+      a.allocated_order_wa, a.physical_count, a.physical_lot, a.spinner;
   ELSE
     v_active_date := public.get_active_stock_date();
 
@@ -360,7 +362,172 @@ BEGIN
      AND lower(a.physical_count) = q.k_count
      AND lower(a.physical_lot) = q.k_lot
      AND lower(a.spinner) = q.k_spinner
-    ORDER BY a.allocated_order_wa, a.physical_count, a.physical_lot, a.spinner;
+    ORDER BY
+      CASE WHEN lower(trim(a.allocated_order_wa)) IN ('(blank)', 'blank') THEN 1 ELSE 0 END,
+      a.allocated_order_wa, a.physical_count, a.physical_lot, a.spinner;
+  END IF;
+END;
+$$;
+
+-- Single-row JSONB payload of stock combinations so Supabase PostgREST's default 1,000-row API cap
+-- never truncates dropdown options (even on 300k+ row stock sheets).
+-- Tuple format per item: [order, count, lot, spinner, stock_qty, queued_qty, upload_date]
+CREATE OR REPLACE FUNCTION public.get_stock_combinations_json(
+  p_include_all_dates boolean DEFAULT false
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+SET statement_timeout = '30s'
+AS $$
+DECLARE
+  v_active_date date;
+  v_rows jsonb := '[]'::jsonb;
+  v_total bigint := 0;
+  v_limit integer := 50000;
+BEGIN
+  IF p_include_all_dates THEN
+    WITH agg_stock AS (
+      SELECT
+        trim(s.allocated_order_wa) AS allocated_order_wa,
+        trim(COALESCE(s.physical_count, '')) AS physical_count,
+        trim(COALESCE(s.physical_lot, '')) AS physical_lot,
+        trim(COALESCE(s.spinner, '')) AS spinner,
+        SUM(COALESCE(s.stock_qty, 0))::numeric(12,2) AS stock_qty,
+        MAX(s.upload_date) AS upload_date
+      FROM public.stock_summary s
+      GROUP BY 1, 2, 3, 4
+    ),
+    agg_queue AS (
+      SELECT
+        lower(trim(r.allocated_order_wa)) AS k_order,
+        lower(trim(COALESCE(r.physical_count, ''))) AS k_count,
+        lower(trim(COALESCE(r.physical_lot, ''))) AS k_lot,
+        lower(trim(COALESCE(r.spinner, ''))) AS k_spinner,
+        SUM(COALESCE(r.required_qty, 0))::numeric(12,2) AS queued_qty
+      FROM public.requisitions r
+      WHERE r.status IN ('Pending Approval', 'Approved')
+      GROUP BY 1, 2, 3, 4
+    ),
+    ordered AS (
+      SELECT
+        a.allocated_order_wa,
+        a.physical_count,
+        a.physical_lot,
+        a.spinner,
+        a.stock_qty,
+        COALESCE(q.queued_qty, 0)::numeric(12,2) AS queued_qty,
+        a.upload_date
+      FROM agg_stock a
+      LEFT JOIN agg_queue q
+        ON lower(a.allocated_order_wa) = q.k_order
+       AND lower(a.physical_count) = q.k_count
+       AND lower(a.physical_lot) = q.k_lot
+       AND lower(a.spinner) = q.k_spinner
+      ORDER BY
+        CASE WHEN lower(a.allocated_order_wa) IN ('(blank)', 'blank') THEN 1 ELSE 0 END,
+        a.allocated_order_wa, a.physical_count, a.physical_lot, a.spinner
+    )
+    SELECT
+      (SELECT count(*) FROM ordered),
+      COALESCE(
+        (SELECT jsonb_agg(jsonb_build_array(
+          o.allocated_order_wa,
+          o.physical_count,
+          o.physical_lot,
+          o.spinner,
+          o.stock_qty,
+          o.queued_qty,
+          o.upload_date::text
+        )) FROM (SELECT * FROM ordered LIMIT v_limit) o),
+        '[]'::jsonb
+      )
+    INTO v_total, v_rows;
+
+    RETURN jsonb_build_object(
+      'active_date', public.get_active_stock_date(),
+      'total_count', v_total,
+      'truncated', v_total > v_limit,
+      'rows', v_rows
+    );
+  ELSE
+    v_active_date := public.get_active_stock_date();
+
+    IF v_active_date IS NULL THEN
+      RETURN jsonb_build_object(
+        'active_date', NULL,
+        'total_count', 0,
+        'truncated', false,
+        'rows', '[]'::jsonb
+      );
+    END IF;
+
+    WITH agg_stock AS (
+      SELECT
+        trim(s.allocated_order_wa) AS allocated_order_wa,
+        trim(COALESCE(s.physical_count, '')) AS physical_count,
+        trim(COALESCE(s.physical_lot, '')) AS physical_lot,
+        trim(COALESCE(s.spinner, '')) AS spinner,
+        SUM(COALESCE(s.stock_qty, 0))::numeric(12,2) AS stock_qty,
+        MAX(s.upload_date) AS upload_date
+      FROM public.stock_summary s
+      WHERE s.upload_date = v_active_date
+      GROUP BY 1, 2, 3, 4
+    ),
+    agg_queue AS (
+      SELECT
+        lower(trim(r.allocated_order_wa)) AS k_order,
+        lower(trim(COALESCE(r.physical_count, ''))) AS k_count,
+        lower(trim(COALESCE(r.physical_lot, ''))) AS k_lot,
+        lower(trim(COALESCE(r.spinner, ''))) AS k_spinner,
+        SUM(COALESCE(r.required_qty, 0))::numeric(12,2) AS queued_qty
+      FROM public.requisitions r
+      WHERE r.status IN ('Pending Approval', 'Approved')
+      GROUP BY 1, 2, 3, 4
+    ),
+    ordered AS (
+      SELECT
+        a.allocated_order_wa,
+        a.physical_count,
+        a.physical_lot,
+        a.spinner,
+        a.stock_qty,
+        COALESCE(q.queued_qty, 0)::numeric(12,2) AS queued_qty,
+        a.upload_date
+      FROM agg_stock a
+      LEFT JOIN agg_queue q
+        ON lower(a.allocated_order_wa) = q.k_order
+       AND lower(a.physical_count) = q.k_count
+       AND lower(a.physical_lot) = q.k_lot
+       AND lower(a.spinner) = q.k_spinner
+      ORDER BY
+        CASE WHEN lower(a.allocated_order_wa) IN ('(blank)', 'blank') THEN 1 ELSE 0 END,
+        a.allocated_order_wa, a.physical_count, a.physical_lot, a.spinner
+    )
+    SELECT
+      (SELECT count(*) FROM ordered),
+      COALESCE(
+        (SELECT jsonb_agg(jsonb_build_array(
+          o.allocated_order_wa,
+          o.physical_count,
+          o.physical_lot,
+          o.spinner,
+          o.stock_qty,
+          o.queued_qty,
+          o.upload_date::text
+        )) FROM (SELECT * FROM ordered LIMIT v_limit) o),
+        '[]'::jsonb
+      )
+    INTO v_total, v_rows;
+
+    RETURN jsonb_build_object(
+      'active_date', v_active_date,
+      'total_count', v_total,
+      'truncated', v_total > v_limit,
+      'rows', v_rows
+    );
   END IF;
 END;
 $$;
@@ -1088,6 +1255,7 @@ GRANT EXECUTE ON FUNCTION public.dhaka_today() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_active_stock_date() TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.login_user(text, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.get_stock_combinations(boolean) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_stock_combinations_json(boolean) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submit_requisition(text, text, text, text, text, text, text, numeric, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.approve_requisition(text, text, numeric, text) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reject_requisition(text, text, text) TO anon, authenticated;

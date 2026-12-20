@@ -427,7 +427,7 @@ export function StockSummaryView({
               </h2>
             </div>
             <span className="text-xs text-[#64748B]">
-              Batch insert: 500 rows/chunk · Never deducts stock on upload
+              Batch insert: 250 rows/chunk · Never deducts stock on upload
             </span>
           </div>
 

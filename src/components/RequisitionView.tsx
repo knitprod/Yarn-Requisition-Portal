@@ -24,6 +24,7 @@ interface RequisitionViewProps {
   currentUser: AppUser;
   combinations: StockCombination[];
   activeStockDate: string | null;
+  onRefreshDropdowns?: () => Promise<void>;
   onPatchCombination: (
     key: { allocated_order_wa: string; physical_count: string; physical_lot: string; spinner: string },
     delta: { stockDelta?: number; queuedDelta?: number }
@@ -37,10 +38,12 @@ export function RequisitionView({
   currentUser,
   combinations,
   activeStockDate,
+  onRefreshDropdowns,
   onPatchCombination,
   onPrintChallan,
 }: RequisitionViewProps) {
   const [subTab, setSubTab] = useState<SubTab>('requisition');
+  const [refreshingStock, setRefreshingStock] = useState(false);
 
   // Option 1: Yarn Requisition state
   const [reqFilters, setReqFilters] = useState<YarnFilterSelection>({
@@ -402,10 +405,30 @@ export function RequisitionView({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#0F172A]">Requisition Module</h1>
-          <p className="mt-0.5 text-xs text-[#64748B]">
-            Active Stock Date:{' '}
-            <span className="font-mono font-medium text-[#0F172A]">{activeStockDate ?? 'None uploaded'}</span>
-          </p>
+          <div className="mt-0.5 flex flex-wrap items-center gap-3 text-xs text-[#64748B]">
+            <span>
+              Active Stock Date:{' '}
+              <span className="font-mono font-medium text-[#0F172A]">{activeStockDate ?? 'None uploaded'}</span>
+            </span>
+            {onRefreshDropdowns && (
+              <button
+                type="button"
+                disabled={refreshingStock}
+                onClick={async () => {
+                  setRefreshingStock(true);
+                  try {
+                    await onRefreshDropdowns();
+                  } finally {
+                    setRefreshingStock(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 font-medium text-[#1E3A5F] hover:underline disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshingStock ? 'animate-spin' : ''}`} />
+                {refreshingStock ? 'Syncing...' : 'Refresh Stock'}
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Clean segmented control for the 2 sub-options */}
