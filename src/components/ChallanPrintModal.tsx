@@ -119,7 +119,7 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
       aria-modal="true"
       aria-labelledby="mrs-print-title"
     >
-      <div className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-lg border border-[#CBD5E1] bg-white shadow-xl">
+      <div className="print-unclamp flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-lg border border-[#CBD5E1] bg-white shadow-xl">
         <div className="no-print flex items-center justify-between border-b border-[#E2E8F0] px-6 py-4">
           <div>
             <h2 id="mrs-print-title" className="text-base font-semibold text-[#0F172A]">
@@ -151,8 +151,8 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
           </div>
         </div>
 
-        <div className="overflow-auto p-6">
-          <div className="print-sheet mx-auto min-w-[820px] border border-[#0F172A] bg-white px-8 py-6 text-[#0F172A]">
+        <div className="print-unclamp overflow-auto p-6">
+          <div className="print-sheet mx-auto min-w-[820px] border border-[#0F172A] bg-white px-7 py-5 text-[#0F172A]">
             {/* Top Header matching the MRS paper slip */}
             <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-4">
               <div />
@@ -198,46 +198,46 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
             </div>
 
             {/* 11-column, minimum 10-row MRS table */}
-            <table className="mt-2.5 w-full border-collapse border border-[#0F172A] text-[11px]">
+            <table className="mt-2 w-full border-collapse border border-[#0F172A] text-[11px]">
               <thead>
                 <tr className="bg-[#F8FAFC]">
-                  <th className="w-10 border border-[#0F172A] px-1.5 py-2 text-center font-semibold">
+                  <th className="w-10 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold whitespace-nowrap">
                     Sl No
                   </th>
-                  <th className="w-20 border border-[#0F172A] px-1.5 py-2 text-center font-semibold">
+                  <th className="w-20 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold">
                     W/O
                   </th>
-                  <th className="w-28 border border-[#0F172A] px-1.5 py-2 text-center font-semibold">
+                  <th className="w-28 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold">
                     Fabrics Type
                   </th>
-                  <th className="border border-[#0F172A] px-2 py-2 text-center font-semibold">
+                  <th className="border border-[#0F172A] px-2 py-1.5 text-center font-semibold">
                     Count of yarn
                   </th>
-                  <th className="w-16 border border-[#0F172A] px-1.5 py-2 text-center font-semibold">
+                  <th className="w-16 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold">
                     Lot
                   </th>
-                  <th className="w-20 border border-[#0F172A] px-1.5 py-2 text-center font-semibold">
+                  <th className="w-20 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold">
                     Brand
                   </th>
-                  <th className="w-20 border border-[#0F172A] px-1.5 py-2 text-center font-semibold leading-tight">
+                  <th className="w-20 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold leading-tight">
                     Required
                     <br />
                     Qty (Kg)
                   </th>
-                  <th className="w-20 border border-[#0F172A] px-1.5 py-2 text-center font-semibold leading-tight">
+                  <th className="w-20 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold leading-tight">
                     Issue
                     <br />
                     Due (Kgs)
                   </th>
-                  <th className="w-20 border border-[#0F172A] px-1.5 py-2 text-center font-semibold leading-tight">
+                  <th className="w-20 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold leading-tight">
                     Issued
                     <br />
                     Qty. (Kg)
                   </th>
-                  <th className="w-24 border border-[#0F172A] px-1.5 py-2 text-center font-semibold">
+                  <th className="w-24 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold">
                     Location
                   </th>
-                  <th className="w-28 border border-[#0F172A] px-1.5 py-2 text-center font-semibold">
+                  <th className="w-28 border border-[#0F172A] px-1.5 py-1.5 text-center font-semibold">
                     Remarks
                   </th>
                 </tr>
@@ -250,36 +250,36 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
                   const noteText = row ? (row.notes || '').replace(/\s+/g, ' ').trim() : '';
 
                   return (
-                    <tr key={row ? row.id : `blank-${idx}`} className="h-8">
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-center font-mono tabular-nums">
+                    <tr key={row ? row.id : `blank-${idx}`} className="h-7">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-center font-mono tabular-nums">
                         {idx + 1}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-center font-mono whitespace-nowrap">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-center font-mono whitespace-nowrap">
                         {row ? row.allocated_order_wa : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-left">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-left">
                         {row ? row.fabric_type : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-2 py-1.5 text-left font-mono">
+                      <td className="border border-[#0F172A] px-2 py-1 text-left font-mono">
                         {row ? row.physical_count : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-center font-mono whitespace-nowrap">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-center font-mono whitespace-nowrap">
                         {row ? row.physical_lot : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-center whitespace-nowrap">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-center whitespace-nowrap">
                         {row ? row.spinner : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-right font-mono tabular-nums whitespace-nowrap">
                         {row ? formatQty(reqVal) : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-right font-mono tabular-nums whitespace-nowrap">
                         {row && dueVal > 0 ? formatQty(dueVal) : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
                         {row && issVal > 0 ? formatQty(issVal) : ''}
                       </td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5">&nbsp;</td>
-                      <td className="border border-[#0F172A] px-1.5 py-1.5 text-[10px] leading-tight">
+                      <td className="border border-[#0F172A] px-1.5 py-1">&nbsp;</td>
+                      <td className="border border-[#0F172A] px-1.5 py-1 text-[10px] leading-tight">
                         {noteText}
                       </td>
                     </tr>
@@ -301,35 +301,31 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
             </div>
 
             {/* Bottom Signature Row */}
-            <div className="mt-14 grid grid-cols-3 items-start gap-12 text-xs">
+            <div className="mt-10 grid grid-cols-3 items-start gap-12 text-xs pb-1">
               <div className="flex flex-col items-start">
-                <div className="w-40 border-t border-[#0F172A] pt-1.5 text-center font-bold">
+                <div className="w-44 border-t border-[#0F172A] pt-1.5 text-center font-bold">
                   Requestor
                 </div>
-                <div className="w-40 pt-0.5 text-center text-[10px] text-[#475569]">
+                <div className="w-44 pt-0.5 text-center text-[11px] font-medium text-[#1E293B]">
                   {requisition.requester_name}
                 </div>
               </div>
               <div className="flex flex-col items-center">
-                <div className="w-36 border-t border-[#0F172A] pt-1.5 text-center">
-                  <span className="inline-block border border-[#0F172A] px-3 py-0.5 font-semibold">
-                    Issued By
-                  </span>
+                <div className="w-44 border-t border-[#0F172A] pt-1.5 text-center font-bold">
+                  Issued By
                 </div>
                 {totals.issuers && (
-                  <div className="pt-0.5 text-center text-[10px] text-[#475569]">
+                  <div className="w-44 pt-0.5 text-center text-[11px] font-medium text-[#1E293B]">
                     {totals.issuers}
                   </div>
                 )}
               </div>
               <div className="flex flex-col items-end">
-                <div className="w-36 border-t border-[#0F172A] pt-1.5 text-center">
-                  <span className="inline-block border border-[#0F172A] px-3 py-0.5 font-semibold">
-                    Approved By
-                  </span>
+                <div className="w-44 border-t border-[#0F172A] pt-1.5 text-center font-bold">
+                  Approved By
                 </div>
                 {totals.approvers && (
-                  <div className="w-36 pt-0.5 text-center text-[10px] text-[#475569]">
+                  <div className="w-44 pt-0.5 text-center text-[11px] font-medium text-[#1E293B]">
                     {totals.approvers}
                   </div>
                 )}
