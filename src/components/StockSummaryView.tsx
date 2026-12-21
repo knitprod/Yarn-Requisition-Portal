@@ -32,15 +32,14 @@ const PAGE_SIZE = 100;
 const UPLOAD_CHUNK_SIZE = 250;
 const BLANK_STATUS_TOKEN = '__BLANK__';
 
-const SELECT_WITH_RETURN =
-  'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, shipment_closed, issued_qty, excess_issue, return_received_qty, stock_qty, created_at';
-const SELECT_WITHOUT_RETURN =
-  'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, shipment_closed, issued_qty, excess_issue, stock_qty, created_at';
+const SELECT_WITH_NET_RECEIVED =
+  'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, net_received_qty, issued_qty, stock_qty, created_at';
+const SELECT_WITHOUT_NET_RECEIVED =
+  'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, issued_qty, stock_qty, created_at';
 
 interface StockSubtotals {
+  net_received_qty: number;
   issued_qty: number;
-  excess_issue: number;
-  return_received_qty: number;
   stock_qty: number;
   row_count: number;
   order_statuses: string[];
@@ -87,7 +86,7 @@ export function StockSummaryView({
   const [isFallbackDate, setIsFallbackDate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [hasReturnReceivedCol, setHasReturnReceivedCol] = useState(true);
+  const [hasNetReceivedCol, setHasNetReceivedCol] = useState(true);
   const [serverSubtotals, setServerSubtotals] = useState<StockSubtotals | null>(null);
   const [loadingSubtotals, setLoadingSubtotals] = useState(false);
   const [statsRpcAvailable, setStatsRpcAvailable] = useState<boolean | null>(null);
@@ -120,9 +119,8 @@ export function StockSummaryView({
     async (targetDate: string | null) => {
       if (!showPreviousDates && !targetDate) {
         setServerSubtotals({
+          net_received_qty: 0,
           issued_qty: 0,
-          excess_issue: 0,
-          return_received_qty: 0,
           stock_qty: 0,
           row_count: 0,
           order_statuses: [],
@@ -153,9 +151,8 @@ export function StockSummaryView({
             : [];
           setStatsRpcAvailable(true);
           setServerSubtotals({
+            net_received_qty: Number(payload.net_received_qty ?? 0),
             issued_qty: Number(payload.issued_qty ?? 0),
-            excess_issue: Number(payload.excess_issue ?? 0),
-            return_received_qty: Number(payload.return_received_qty ?? 0),
             stock_qty: Number(payload.stock_qty ?? 0),
             row_count: Number(payload.row_count ?? 0),
             order_statuses: statuses,
@@ -221,9 +218,8 @@ export function StockSummaryView({
         setRows([]);
         setTotalCount(0);
         setServerSubtotals({
+          net_received_qty: 0,
           issued_qty: 0,
-          excess_issue: 0,
-          return_received_qty: 0,
           stock_qty: 0,
           row_count: 0,
           order_statuses: [],
@@ -282,20 +278,22 @@ export function StockSummaryView({
         return orderedQuery.range(from, to);
       };
 
-      let useReturnCol = hasReturnReceivedCol;
-      let res = await runPagedQuery(useReturnCol ? SELECT_WITH_RETURN : SELECT_WITHOUT_RETURN);
+      let useNetRecCol = hasNetReceivedCol;
+      let res = await runPagedQuery(
+        useNetRecCol ? SELECT_WITH_NET_RECEIVED : SELECT_WITHOUT_NET_RECEIVED
+      );
 
-      if (res.error && useReturnCol && isMissingColumnError(res.error, 'return_received_qty')) {
-        useReturnCol = false;
-        setHasReturnReceivedCol(false);
-        res = await runPagedQuery(SELECT_WITHOUT_RETURN);
+      if (res.error && useNetRecCol && isMissingColumnError(res.error, 'net_received_qty')) {
+        useNetRecCol = false;
+        setHasNetReceivedCol(false);
+        res = await runPagedQuery(SELECT_WITHOUT_NET_RECEIVED);
       }
 
       if (res.error) {
         const isTimeout =
           res.error.code === '57014' || /statement timeout/i.test(res.error.message || '');
         if (isTimeout) {
-          const fastCols = useReturnCol ? SELECT_WITH_RETURN : SELECT_WITHOUT_RETURN;
+          const fastCols = useNetRecCol ? SELECT_WITH_NET_RECEIVED : SELECT_WITHOUT_NET_RECEIVED;
           const fastQuery = buildFilteredQuery(fastCols, false);
           const { data: fastData, error: fastErr } = await fastQuery
             .order('id', { ascending: true })
@@ -335,7 +333,7 @@ export function StockSummaryView({
     } finally {
       setLoading(false);
     }
-  }, [fetchSubtotals, filters, hasReturnReceivedCol, orderStatusFilter, page, showPreviousDates, todayDhaka]);
+  }, [fetchSubtotals, filters, hasNetReceivedCol, orderStatusFilter, page, showPreviousDates, todayDhaka]);
 
   useEffect(() => {
     void fetchStockRows();
@@ -434,16 +432,29 @@ export function StockSummaryView({
       const total = parsed.rows.length;
       let inserted = 0;
 
+      let uploadHasNetRecCol = hasNetReceivedCol;
+      const stripNetRec = (items: typeof parsed.rows) =>
+        items.map(({ net_received_qty: _ignored, ...rest }) => rest);
+
       const insertChunkResilient = async (chunk: typeof parsed.rows) => {
-        const { error: insErr } = await client.from('stock_summary').insert(chunk);
+        const payload = uploadHasNetRecCol ? chunk : stripNetRec(chunk);
+        const { error: insErr } = await client.from('stock_summary').insert(payload);
         if (!insErr) return;
+        if (uploadHasNetRecCol && isMissingColumnError(insErr, 'net_received_qty')) {
+          uploadHasNetRecCol = false;
+          setHasNetReceivedCol(false);
+          const { error: retryErr } = await client.from('stock_summary').insert(stripNetRec(chunk));
+          if (!retryErr) return;
+          throw new Error(`[Insert rows] ${retryErr.message}`);
+        }
         const isTimeout =
           insErr.code === '57014' || /statement timeout/i.test(insErr.message || '');
         if (isTimeout && chunk.length > 50) {
           const SUB_CHUNK = 50;
           for (let j = 0; j < chunk.length; j += SUB_CHUNK) {
             const sub = chunk.slice(j, j + SUB_CHUNK);
-            const { error: subErr } = await client.from('stock_summary').insert(sub);
+            const subPayload = uploadHasNetRecCol ? sub : stripNetRec(sub);
+            const { error: subErr } = await client.from('stock_summary').insert(subPayload);
             if (subErr) throw new Error(`[Insert rows] ${subErr.message}`);
           }
           return;
@@ -508,20 +519,17 @@ export function StockSummaryView({
   );
 
   const pageSubtotals = useMemo<StockSubtotals>(() => {
+    let netRecv = 0;
     let issued = 0;
-    let excess = 0;
-    let retRecv = 0;
     let stock = 0;
     for (const r of rows) {
+      netRecv += Number(r.net_received_qty || 0);
       issued += Number(r.issued_qty || 0);
-      excess += Number(r.excess_issue || 0);
-      retRecv += Number(r.return_received_qty || 0);
       stock += Number(r.stock_qty || 0);
     }
     return {
+      net_received_qty: Math.round(netRecv * 100) / 100,
       issued_qty: Math.round(issued * 100) / 100,
-      excess_issue: Math.round(excess * 100) / 100,
-      return_received_qty: Math.round(retRecv * 100) / 100,
       stock_qty: Math.round(stock * 100) / 100,
       row_count: rows.length,
       order_statuses: [],
@@ -530,8 +538,8 @@ export function StockSummaryView({
 
   const displayedSubtotals: StockSubtotals = serverSubtotals ?? pageSubtotals;
   const isPageFallbackSubtotal = serverSubtotals === null;
-  const colSpanCount = 10 + (showPreviousDates ? 1 : 0) + (isSuperAdmin ? 1 : 0);
-  const labelColSpan = 6 + (showPreviousDates ? 1 : 0);
+  const colSpanCount = 8 + (showPreviousDates ? 1 : 0) + (isSuperAdmin ? 1 : 0);
+  const labelColSpan = 5 + (showPreviousDates ? 1 : 0);
 
   const progressPct =
     uploadProgress && uploadProgress.total > 0
@@ -784,13 +792,13 @@ export function StockSummaryView({
         </div>
       </section>
 
-      {/* Schema migration notice if return_received_qty or stats RPC isn't installed yet */}
-      {(!hasReturnReceivedCol || statsRpcAvailable === false) && (
+      {/* Schema migration notice if net_received_qty or stats RPC isn't installed yet */}
+      {(!hasNetReceivedCol || statsRpcAvailable === false) && (
         <div className="flex items-start gap-2 rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-4 py-2.5 text-xs text-[#92400E]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span>
-            {!hasReturnReceivedCol
-              ? 'The return_received_qty column is not in Supabase yet. Run the updated supabase_schema.sql once in Supabase SQL Editor to track Return Received quantities and full-dataset subtotals.'
+            {!hasNetReceivedCol
+              ? 'The net_received_qty column is not in Supabase yet. Run the updated supabase_schema.sql once in Supabase SQL Editor to enable Net Received tracking and Net Issued Qty updates on returns.'
               : 'Subtotals currently show the loaded page only. Run the updated supabase_schema.sql once in Supabase SQL Editor to enable full-dataset server subtotals.'}
           </span>
         </div>
@@ -813,7 +821,22 @@ export function StockSummaryView({
       )}
 
       {/* Filtered Subtotals Bar */}
-      <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <section className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-3">
+          <div className="text-[11px] font-medium text-[#64748B]">
+            Subtotal · Net Received
+          </div>
+          <div className="mt-1 font-mono text-base font-semibold text-[#0F172A] tabular-nums">
+            {loadingSubtotals && isPageFallbackSubtotal ? '...' : `${formatQty(displayedSubtotals.net_received_qty)} kg`}
+          </div>
+          <div className="mt-0.5 text-[10px] text-[#94A3B8]">
+            {hasNetReceivedCol
+              ? isPageFallbackSubtotal
+                ? 'Current page subtotal'
+                : `All ${displayedSubtotals.row_count.toLocaleString()} filtered rows`
+              : 'Pending SQL migration'}
+          </div>
+        </div>
         <div className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-3">
           <div className="text-[11px] font-medium text-[#64748B]">
             Subtotal · Issued Qty
@@ -822,29 +845,7 @@ export function StockSummaryView({
             {loadingSubtotals && isPageFallbackSubtotal ? '...' : `${formatQty(displayedSubtotals.issued_qty)} kg`}
           </div>
           <div className="mt-0.5 text-[10px] text-[#94A3B8]">
-            {isPageFallbackSubtotal ? 'Current page subtotal' : `All ${displayedSubtotals.row_count.toLocaleString()} filtered rows`}
-          </div>
-        </div>
-        <div className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-3">
-          <div className="text-[11px] font-medium text-[#64748B]">
-            Subtotal · Excess Issue
-          </div>
-          <div className={`mt-1 font-mono text-base font-semibold tabular-nums ${displayedSubtotals.excess_issue > 0 ? 'text-[#B45309]' : 'text-[#0F172A]'}`}>
-            {loadingSubtotals && isPageFallbackSubtotal ? '...' : `${formatQty(displayedSubtotals.excess_issue)} kg`}
-          </div>
-          <div className="mt-0.5 text-[10px] text-[#94A3B8]">
-            {isPageFallbackSubtotal ? 'Current page subtotal' : `All ${displayedSubtotals.row_count.toLocaleString()} filtered rows`}
-          </div>
-        </div>
-        <div className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-3">
-          <div className="text-[11px] font-medium text-[#64748B]">
-            Subtotal · Return Received
-          </div>
-          <div className={`mt-1 font-mono text-base font-semibold tabular-nums ${displayedSubtotals.return_received_qty > 0 ? 'text-[#15803D]' : 'text-[#0F172A]'}`}>
-            {loadingSubtotals && isPageFallbackSubtotal ? '...' : `${formatQty(displayedSubtotals.return_received_qty)} kg`}
-          </div>
-          <div className="mt-0.5 text-[10px] text-[#94A3B8]">
-            {hasReturnReceivedCol ? 'Added back to stock' : 'Pending SQL migration'}
+            {isPageFallbackSubtotal ? 'Current page subtotal' : `All ${displayedSubtotals.row_count.toLocaleString()} filtered rows (net of returns)`}
           </div>
         </div>
         <div className="rounded-lg border border-[#E2E8F0] bg-white px-4 py-3">
@@ -902,10 +903,8 @@ export function StockSummaryView({
                 <th className="px-4 py-2.5 whitespace-nowrap">Yarn Lot</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">Spinner</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">Order Status</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">Ship. Closed</th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">Net Received</th>
                 <th className="px-4 py-2.5 text-right whitespace-nowrap">Issued Qty</th>
-                <th className="px-4 py-2.5 text-right whitespace-nowrap">Excess Issue</th>
-                <th className="px-4 py-2.5 text-right whitespace-nowrap">Return Received</th>
                 <th className="px-4 py-2.5 text-right whitespace-nowrap">Stock Qty</th>
                 {isSuperAdmin && <th className="px-4 py-2.5 text-right whitespace-nowrap">Action</th>}
               </tr>
@@ -922,10 +921,8 @@ export function StockSummaryView({
                     <td className="px-4 py-2.5"><div className="h-3.5 w-20 rounded bg-[#E2E8F0]" /></td>
                     <td className="px-4 py-2.5"><div className="h-3.5 w-28 rounded bg-[#E2E8F0]" /></td>
                     <td className="px-4 py-2.5"><div className="h-3.5 w-16 rounded bg-[#E2E8F0]" /></td>
-                    <td className="px-4 py-2.5"><div className="h-3.5 w-12 rounded bg-[#E2E8F0]" /></td>
                     <td className="px-4 py-2.5 text-right"><div className="ml-auto h-3.5 w-16 rounded bg-[#E2E8F0]" /></td>
-                    <td className="px-4 py-2.5 text-right"><div className="ml-auto h-3.5 w-14 rounded bg-[#E2E8F0]" /></td>
-                    <td className="px-4 py-2.5 text-right"><div className="ml-auto h-3.5 w-14 rounded bg-[#E2E8F0]" /></td>
+                    <td className="px-4 py-2.5 text-right"><div className="ml-auto h-3.5 w-16 rounded bg-[#E2E8F0]" /></td>
                     <td className="px-4 py-2.5 text-right"><div className="ml-auto h-3.5 w-16 rounded bg-[#E2E8F0]" /></td>
                     {isSuperAdmin && (
                       <td className="px-4 py-2.5 text-right"><div className="ml-auto h-3.5 w-12 rounded bg-[#E2E8F0]" /></td>
@@ -966,27 +963,11 @@ export function StockSummaryView({
                     <td className="px-4 py-2.5 text-[#475569] whitespace-nowrap">
                       {row.order_status || '—'}
                     </td>
-                    <td className="px-4 py-2.5 text-[#475569] whitespace-nowrap">
-                      {row.shipment_closed || '—'}
+                    <td className="px-4 py-2.5 text-right font-mono text-[#334155] tabular-nums whitespace-nowrap">
+                      {formatQty(row.net_received_qty ?? 0)}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono text-[#334155] tabular-nums whitespace-nowrap">
                       {formatQty(row.issued_qty)}
-                    </td>
-                    <td
-                      className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                        Number(row.excess_issue) > 0 ? 'font-medium text-[#B45309]' : 'text-[#64748B]'
-                      }`}
-                    >
-                      {formatQty(row.excess_issue)}
-                    </td>
-                    <td
-                      className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                        Number(row.return_received_qty ?? 0) > 0
-                          ? 'font-medium text-[#15803D]'
-                          : 'text-[#64748B]'
-                      }`}
-                    >
-                      {formatQty(row.return_received_qty ?? 0)}
                     </td>
                     <td
                       className={`px-4 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
@@ -1023,21 +1004,10 @@ export function StockSummaryView({
                       : `Filtered Subtotal (${displayedSubtotals.row_count.toLocaleString()} rows)`}
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                    {formatQty(displayedSubtotals.net_received_qty)}
+                  </td>
+                  <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                     {formatQty(displayedSubtotals.issued_qty)}
-                  </td>
-                  <td
-                    className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                      displayedSubtotals.excess_issue > 0 ? 'text-[#B45309]' : 'text-[#334155]'
-                    }`}
-                  >
-                    {formatQty(displayedSubtotals.excess_issue)}
-                  </td>
-                  <td
-                    className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                      displayedSubtotals.return_received_qty > 0 ? 'text-[#15803D]' : 'text-[#334155]'
-                    }`}
-                  >
-                    {formatQty(displayedSubtotals.return_received_qty)}
                   </td>
                   <td
                     className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
@@ -1056,7 +1026,7 @@ export function StockSummaryView({
 
       {editingRow && isSuperAdmin && (
         <SuperAdminEditModal
-          target={{ kind: 'stock', row: editingRow, hasReturnReceivedCol }}
+          target={{ kind: 'stock', row: editingRow, hasNetReceivedCol }}
           currentUser={currentUser}
           onClose={() => setEditingRow(null)}
           onSaved={(_kind, updated) => {

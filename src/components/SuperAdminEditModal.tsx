@@ -14,7 +14,7 @@ import {
 export type SuperAdminEditTarget =
   | { kind: 'requisition'; row: RequisitionRow }
   | { kind: 'return'; row: ReturnRow }
-  | { kind: 'stock'; row: StockSummaryRow; hasReturnReceivedCol: boolean };
+  | { kind: 'stock'; row: StockSummaryRow; hasNetReceivedCol: boolean };
 
 interface SuperAdminEditModalProps {
   target: SuperAdminEditTarget;
@@ -96,10 +96,8 @@ export function SuperAdminEditModal({
       physical_lot: s?.physical_lot ?? '',
       spinner: s?.spinner ?? '',
       order_status: s?.order_status ?? '',
-      shipment_closed: s?.shipment_closed ?? '',
+      net_received_qty: s ? String(s.net_received_qty ?? 0) : '0',
       issued_qty: s ? String(s.issued_qty) : '0',
-      excess_issue: s ? String(s.excess_issue) : '0',
-      return_received_qty: s ? String(s.return_received_qty ?? 0) : '0',
       stock_qty: s ? String(s.stock_qty) : '0',
     };
   });
@@ -216,17 +214,15 @@ export function SuperAdminEditModal({
           physical_lot: stockForm.physical_lot.trim(),
           spinner: stockForm.spinner.trim(),
           order_status: stockForm.order_status.trim(),
-          shipment_closed: stockForm.shipment_closed.trim(),
           issued_qty: parseNum(stockForm.issued_qty),
-          excess_issue: parseNum(stockForm.excess_issue),
           stock_qty: parseNum(stockForm.stock_qty),
         };
-        if (target.hasReturnReceivedCol) {
-          payload.return_received_qty = parseNum(stockForm.return_received_qty);
+        if (target.hasNetReceivedCol) {
+          payload.net_received_qty = parseNum(stockForm.net_received_qty);
         }
-        const selectCols = target.hasReturnReceivedCol
-          ? 'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, shipment_closed, issued_qty, excess_issue, return_received_qty, stock_qty, created_at'
-          : 'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, shipment_closed, issued_qty, excess_issue, stock_qty, created_at';
+        const selectCols = target.hasNetReceivedCol
+          ? 'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, net_received_qty, issued_qty, stock_qty, created_at'
+          : 'id, upload_date, allocated_order_wa, spinner, physical_lot, physical_count, order_status, issued_qty, stock_qty, created_at';
 
         const { data, error: updErr } = await client
           .from('stock_summary')
@@ -240,7 +236,7 @@ export function SuperAdminEditModal({
           action: 'Stock Row Edited (Super Admin)',
           actor: currentUser.user_name,
           reference: `${target.row.upload_date} #${target.row.id}`,
-          details: `Order: ${String(payload.allocated_order_wa)} | Count: ${String(payload.physical_count)} | Lot: ${String(payload.physical_lot)} | Issued: ${target.row.issued_qty} -> ${String(payload.issued_qty)} | Excess: ${target.row.excess_issue} -> ${String(payload.excess_issue)} | Stock: ${target.row.stock_qty} -> ${String(payload.stock_qty)}${target.hasReturnReceivedCol ? ` | Return Recv: ${target.row.return_received_qty ?? 0} -> ${String(payload.return_received_qty)}` : ''}`,
+          details: `Order: ${String(payload.allocated_order_wa)} | Count: ${String(payload.physical_count)} | Lot: ${String(payload.physical_lot)}${target.hasNetReceivedCol ? ` | Net Recv: ${target.row.net_received_qty ?? 0} -> ${String(payload.net_received_qty)}` : ''} | Issued: ${target.row.issued_qty} -> ${String(payload.issued_qty)} | Stock: ${target.row.stock_qty} -> ${String(payload.stock_qty)}`,
         });
 
         onSaved('stock', data as unknown as StockSummaryRow);
@@ -641,14 +637,17 @@ export function SuperAdminEditModal({
                   className={INPUT_BASE}
                 />
               </Field>
-              <Field label="Ship. Closed">
-                <input
-                  type="text"
-                  value={stockForm.shipment_closed}
-                  onChange={(e) => setStockForm((p) => ({ ...p, shipment_closed: e.target.value }))}
-                  className={INPUT_BASE}
-                />
-              </Field>
+              {target.hasNetReceivedCol && (
+                <Field label="Net Received (kg)">
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={stockForm.net_received_qty}
+                    onChange={(e) => setStockForm((p) => ({ ...p, net_received_qty: e.target.value }))}
+                    className={`${INPUT_MONO} text-right tabular-nums`}
+                  />
+                </Field>
+              )}
               <Field label="Issued Qty (kg)">
                 <input
                   type="number"
@@ -658,26 +657,6 @@ export function SuperAdminEditModal({
                   className={`${INPUT_MONO} text-right tabular-nums`}
                 />
               </Field>
-              <Field label="Excess Issue (kg)">
-                <input
-                  type="number"
-                  step="0.01"
-                  value={stockForm.excess_issue}
-                  onChange={(e) => setStockForm((p) => ({ ...p, excess_issue: e.target.value }))}
-                  className={`${INPUT_MONO} text-right tabular-nums`}
-                />
-              </Field>
-              {target.hasReturnReceivedCol && (
-                <Field label="Return Received (kg)">
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={stockForm.return_received_qty}
-                    onChange={(e) => setStockForm((p) => ({ ...p, return_received_qty: e.target.value }))}
-                    className={`${INPUT_MONO} text-right tabular-nums`}
-                  />
-                </Field>
-              )}
               <Field label="Stock Qty (kg)">
                 <input
                   type="number"

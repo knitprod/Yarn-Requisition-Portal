@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Printer, RefreshCw, AlertCircle, CheckCircle2, Pencil } from 'lucide-react';
+import { Printer, RefreshCw, AlertCircle, CheckCircle2, Pencil, Check, X } from 'lucide-react';
 import { StatusText } from './StatusText';
 import { InlineDeleteButton } from './InlineDeleteButton';
 import { SuperAdminEditModal } from './SuperAdminEditModal';
@@ -11,7 +11,13 @@ import {
 import { exportRequisitionsToExcel } from '../lib/excelExport';
 import { formatQty, getDhakaToday } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
-import { isSuperAdminUser, type AppUser, type RequisitionRow, type StockCombination } from '../types';
+import {
+  isAdminRole,
+  isSuperAdminUser,
+  type AppUser,
+  type RequisitionRow,
+  type StockCombination,
+} from '../types';
 
 interface StoreIssueViewProps {
   currentUser: AppUser;
@@ -41,7 +47,11 @@ export function StoreIssueView({
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [editingRow, setEditingRow] = useState<RequisitionRow | null>(null);
   const [deletingRowId, setDeletingRowId] = useState<number | null>(null);
+  const [lotBrandEditId, setLotBrandEditId] = useState<number | null>(null);
+  const [lotBrandDraft, setLotBrandDraft] = useState<{ lot: string; spinner: string }>({ lot: '', spinner: '' });
+  const [savingLotBrandId, setSavingLotBrandId] = useState<number | null>(null);
   const isSuperAdmin = isSuperAdminUser(currentUser);
+  const canEditLotBrand = isAdminRole(currentUser.user_type) || isSuperAdmin;
   const todayDhaka = getDhakaToday();
 
   const fetchStoreQueue = useCallback(async () => {
@@ -224,6 +234,66 @@ export function StoreIssueView({
     }
   }
 
+  function startLotBrandEdit(row: RequisitionRow) {
+    setLotBrandEditId(row.id);
+    setLotBrandDraft({
+      lot: row.physical_lot ?? '',
+      spinner: row.spinner ?? '',
+    });
+    setMessage(null);
+  }
+
+  async function handleSaveLotBrand(row: RequisitionRow) {
+    if (!canEditLotBrand) return;
+    const nextLot = lotBrandDraft.lot.trim();
+    const nextSpinner = lotBrandDraft.spinner.trim();
+    if (!nextLot || !nextSpinner) {
+      setMessage({ type: 'err', text: 'Both Yarn Lot and Brand / Spinner are required.' });
+      return;
+    }
+
+    setSavingLotBrandId(row.id);
+    setMessage(null);
+    try {
+      const client = requireSupabase();
+      const { error } = await client
+        .from('requisitions')
+        .update({
+          physical_lot: nextLot,
+          spinner: nextSpinner,
+        })
+        .eq('id', row.id);
+      if (error) throw error;
+
+      await client.from('audit_log').insert({
+        action: 'Lot / Brand Edited (Store Issue)',
+        actor: currentUser.user_name,
+        reference: row.challan_no,
+        details: `Row #${row.id} | Order: ${row.allocated_order_wa} | Lot: ${row.physical_lot} -> ${nextLot} | Spinner/Brand: ${row.spinner} -> ${nextSpinner}`,
+      });
+
+      setRows((curr) =>
+        curr.map((item) =>
+          item.id === row.id
+            ? { ...item, physical_lot: nextLot, spinner: nextSpinner }
+            : item
+        )
+      );
+      setLotBrandEditId(null);
+      setMessage({
+        type: 'ok',
+        text: `Updated Lot / Brand for ${row.challan_no} (${row.allocated_order_wa}) to ${nextLot} · ${nextSpinner}.`,
+      });
+    } catch (err) {
+      setMessage({
+        type: 'err',
+        text: `[Edit Lot/Brand] ${extractSupabaseError(err, 'Failed to update Lot and Brand.')}`,
+      });
+    } finally {
+      setSavingLotBrandId(null);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -342,10 +412,70 @@ export function StoreIssueView({
                         {row.allocated_order_wa}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
-                        <div className="font-mono text-[#334155]">
-                          {row.physical_count} · {row.physical_lot}
-                        </div>
-                        <div className="text-[11px] text-[#64748B]">{row.spinner}</div>
+                        {lotBrandEditId === row.id && canEditLotBrand ? (
+                          <div className="space-y-1.5 min-w-[165px]">
+                            <div className="font-mono text-[10px] text-[#64748B]">{row.physical_count}</div>
+                            <input
+                              type="text"
+                              value={lotBrandDraft.lot}
+                              onChange={(e) =>
+                                setLotBrandDraft((p) => ({ ...p, lot: e.target.value }))
+                              }
+                              placeholder="Yarn Lot"
+                              aria-label={`Yarn Lot for ${row.challan_no}`}
+                              className="w-full rounded border border-[#1E3A5F] bg-white px-2 py-1 font-mono text-[11px] text-[#0F172A] focus:outline-none"
+                            />
+                            <input
+                              type="text"
+                              value={lotBrandDraft.spinner}
+                              onChange={(e) =>
+                                setLotBrandDraft((p) => ({ ...p, spinner: e.target.value }))
+                              }
+                              placeholder="Brand / Spinner"
+                              aria-label={`Brand / Spinner for ${row.challan_no}`}
+                              className="w-full rounded border border-[#1E3A5F] bg-white px-2 py-1 text-[11px] text-[#0F172A] focus:outline-none"
+                            />
+                            <div className="flex items-center gap-1 pt-0.5">
+                              <button
+                                type="button"
+                                disabled={savingLotBrandId === row.id}
+                                onClick={() => void handleSaveLotBrand(row)}
+                                className="inline-flex items-center gap-0.5 rounded bg-[#15803D] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#166534] disabled:opacity-50"
+                              >
+                                <Check className="h-3 w-3" />
+                                {savingLotBrandId === row.id ? 'Saving...' : 'Save'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingLotBrandId === row.id}
+                                onClick={() => setLotBrandEditId(null)}
+                                className="inline-flex items-center gap-0.5 rounded border border-[#CBD5E1] bg-white px-2 py-0.5 text-[10px] font-medium text-[#334155] hover:bg-[#F1F5F9]"
+                              >
+                                <X className="h-3 w-3" />
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="font-mono text-[#334155]">
+                              {row.physical_count} · {row.physical_lot}
+                            </div>
+                            <div className="flex items-center gap-2 text-[11px] text-[#64748B]">
+                              <span>{row.spinner}</span>
+                              {canEditLotBrand && !isSuperAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => startLotBrandEdit(row)}
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-medium text-[#1E3A5F] hover:underline"
+                                >
+                                  <Pencil className="h-2.5 w-2.5" />
+                                  Edit Lot/Brand
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-[#475569] whitespace-nowrap">{row.fabric_type}</td>
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
@@ -421,6 +551,16 @@ export function StoreIssueView({
                                 {isBusy ? 'Issuing...' : 'Set Issued'}
                               </button>
                             </>
+                          )}
+                          {canEditLotBrand && !isSuperAdmin && lotBrandEditId !== row.id && (
+                            <button
+                              type="button"
+                              onClick={() => startLotBrandEdit(row)}
+                              className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#1E3A5F] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              Lot/Brand
+                            </button>
                           )}
                           {isSuperAdmin && (
                             <>

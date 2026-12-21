@@ -101,13 +101,17 @@ CREATE TABLE IF NOT EXISTS public.stock_summary (
   issued_qty numeric(12,2) NOT NULL DEFAULT 0,
   excess_issue numeric(12,2) NOT NULL DEFAULT 0,
   return_received_qty numeric(12,2) NOT NULL DEFAULT 0,
+  net_received_qty numeric(12,2) NOT NULL DEFAULT 0,
   stock_qty numeric(12,2) NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Migration: add return_received_qty column on existing databases
+-- Migration: add return_received_qty and net_received_qty columns on existing databases
 ALTER TABLE public.stock_summary
   ADD COLUMN IF NOT EXISTS return_received_qty numeric(12,2) NOT NULL DEFAULT 0;
+
+ALTER TABLE public.stock_summary
+  ADD COLUMN IF NOT EXISTS net_received_qty numeric(12,2) NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_stock_summary_upload_date
   ON public.stock_summary (upload_date);
@@ -1523,7 +1527,8 @@ BEGIN
     UPDATE public.stock_summary
     SET
       stock_qty = COALESCE(stock_qty, 0) + v_received,
-      return_received_qty = COALESCE(return_received_qty, 0) + v_received
+      return_received_qty = COALESCE(return_received_qty, 0) + v_received,
+      issued_qty = GREATEST(0, COALESCE(issued_qty, 0) - v_received)
     WHERE id = v_stock.id;
     v_stock_id := v_stock.id;
   ELSE
@@ -1538,6 +1543,7 @@ BEGIN
       issued_qty,
       excess_issue,
       return_received_qty,
+      net_received_qty,
       stock_qty
     ) VALUES (
       v_today,
@@ -1550,6 +1556,7 @@ BEGIN
       0,
       0,
       v_received,
+      0,
       v_received
     )
     RETURNING id INTO v_stock_id;
@@ -2433,6 +2440,7 @@ DECLARE
   v_issued numeric(14,2) := 0;
   v_excess numeric(14,2) := 0;
   v_return_rec numeric(14,2) := 0;
+  v_net_rec numeric(14,2) := 0;
   v_stock numeric(14,2) := 0;
   v_rows bigint := 0;
   v_statuses jsonb := '[]'::jsonb;
@@ -2441,9 +2449,10 @@ BEGIN
     COALESCE(SUM(s.issued_qty), 0)::numeric(14,2),
     COALESCE(SUM(s.excess_issue), 0)::numeric(14,2),
     COALESCE(SUM(s.return_received_qty), 0)::numeric(14,2),
+    COALESCE(SUM(s.net_received_qty), 0)::numeric(14,2),
     COALESCE(SUM(s.stock_qty), 0)::numeric(14,2),
     COUNT(*)
-  INTO v_issued, v_excess, v_return_rec, v_stock, v_rows
+  INTO v_issued, v_excess, v_return_rec, v_net_rec, v_stock, v_rows
   FROM public.stock_summary s
   WHERE (v_date IS NULL OR s.upload_date = v_date)
     AND (v_order IS NULL OR s.allocated_order_wa = v_order)
@@ -2469,6 +2478,7 @@ BEGIN
     'issued_qty', v_issued,
     'excess_issue', v_excess,
     'return_received_qty', v_return_rec,
+    'net_received_qty', v_net_rec,
     'stock_qty', v_stock,
     'row_count', v_rows,
     'order_statuses', v_statuses

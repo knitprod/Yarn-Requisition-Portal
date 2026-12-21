@@ -1107,6 +1107,7 @@ export function RequisitionView({
                     <th className="px-4 py-2.5 whitespace-nowrap">Spinner</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Fabric</th>
                     <th className="px-4 py-2.5 text-right whitespace-nowrap">Req. Qty</th>
+                    <th className="px-4 py-2.5 text-right whitespace-nowrap">Issued Qty</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Status</th>
                     <th className="px-4 py-2.5 text-right whitespace-nowrap">Action</th>
                   </tr>
@@ -1114,7 +1115,7 @@ export function RequisitionView({
                 <tbody className="divide-y divide-[#F1F5F9]">
                   {filteredRecentReqs.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="px-4 py-8 text-center text-[#64748B]">
+                      <td colSpan={10} className="px-4 py-8 text-center text-[#64748B]">
                         {loadingReqs
                           ? 'Loading requisitions...'
                           : recentReqs.length === 0
@@ -1148,6 +1149,9 @@ export function RequisitionView({
                           <td className="px-4 py-2.5 text-[#475569] whitespace-nowrap">{req.fabric_type}</td>
                           <td className="px-4 py-2.5 text-right font-mono font-medium tabular-nums whitespace-nowrap">
                             {formatQty(req.required_qty)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-[#334155]">
+                            {Number(req.issued_qty) > 0 ? formatQty(req.issued_qty) : '—'}
                           </td>
                           <td className="px-4 py-2.5">
                             <StatusText status={req.status} />

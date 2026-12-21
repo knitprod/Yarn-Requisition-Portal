@@ -74,6 +74,7 @@ export interface StockSummaryRow {
   issued_qty: number;
   excess_issue: number;
   return_received_qty?: number;
+  net_received_qty?: number;
   stock_qty: number;
   created_at: string;
 }

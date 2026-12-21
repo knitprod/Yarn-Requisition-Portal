@@ -16,6 +16,7 @@ export interface ParsedStockInsertRow {
   shipment_closed: string;
   issued_qty: number;
   excess_issue: number;
+  net_received_qty: number;
   stock_qty: number;
 }
 
@@ -46,6 +47,7 @@ type TargetField =
   | 'shipment_closed'
   | 'issued_qty'
   | 'excess_issue'
+  | 'net_received_qty'
   | 'stock_qty';
 
 const FIELD_ALIASES: Record<TargetField, string[]> = {
@@ -107,6 +109,17 @@ const FIELD_ALIASES: Record<TargetField, string[]> = {
     'excess_issue',
     'excess qty',
     'excess',
+  ],
+  net_received_qty: [
+    'net received',
+    'net_received',
+    'net received qty',
+    'net_received_qty',
+    'net recv',
+    'net receive',
+    'received qty',
+    'total received',
+    'received',
   ],
   stock_qty: [
     'stock qty',
@@ -372,6 +385,8 @@ export async function parseStockFile(file: File, uploadDate: string): Promise<St
 
     const issuedQty = indices.issued_qty !== undefined ? parseNumberSafe(rawRow[indices.issued_qty]) : 0;
     const excessIssue = indices.excess_issue !== undefined ? parseNumberSafe(rawRow[indices.excess_issue]) : 0;
+    const netReceivedQty =
+      indices.net_received_qty !== undefined ? parseNumberSafe(rawRow[indices.net_received_qty]) : 0;
     const stockQty = indices.stock_qty !== undefined ? parseNumberSafe(rawRow[indices.stock_qty]) : 0;
 
     rows.push({
@@ -384,6 +399,7 @@ export async function parseStockFile(file: File, uploadDate: string): Promise<St
       shipment_closed: shipClosedVal,
       issued_qty: issuedQty,
       excess_issue: excessIssue,
+      net_received_qty: netReceivedQty,
       stock_qty: stockQty,
     });
   }

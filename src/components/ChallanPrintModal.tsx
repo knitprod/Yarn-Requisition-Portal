@@ -138,86 +138,63 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
                 <span className="text-[#475569]">Assigned Unit</span>
                 <span className="font-medium">{requisition.assigned_unit || '—'}</span>
               </div>
-              {!isMultiLine && (
-                <>
-                  <div className="flex justify-between border-b border-[#E2E8F0] pb-1.5">
-                    <span className="text-[#475569]">Order Number (WA)</span>
-                    <span className="font-mono font-medium">{requisition.allocated_order_wa}</span>
-                  </div>
-                  <div className="flex justify-between border-b border-[#E2E8F0] pb-1.5">
-                    <span className="text-[#475569]">Fabric Type</span>
-                    <span className="font-medium">{requisition.fabric_type}</span>
-                  </div>
-                </>
-              )}
             </div>
 
-            <table className="mt-6 w-full border-collapse border border-[#CBD5E1] text-xs">
+            <table className="mt-6 w-full border-collapse border border-[#CBD5E1] text-[11px]">
               <thead>
                 <tr className="bg-[#F1F5F9]">
-                  {isMultiLine && (
-                    <th className="border border-[#CBD5E1] px-2 py-2 text-center font-semibold w-8">#</th>
-                  )}
-                  {isMultiLine && (
-                    <th className="border border-[#CBD5E1] px-2.5 py-2 text-left font-semibold">Order WA</th>
-                  )}
-                  {isMultiLine && (
-                    <th className="border border-[#CBD5E1] px-2.5 py-2 text-left font-semibold">Fabric Type</th>
-                  )}
-                  <th className="border border-[#CBD5E1] px-2.5 py-2 text-left font-semibold">Yarn Count</th>
-                  <th className="border border-[#CBD5E1] px-2.5 py-2 text-left font-semibold">Yarn Lot</th>
-                  <th className="border border-[#CBD5E1] px-2.5 py-2 text-left font-semibold">Spinner</th>
-                  <th className="border border-[#CBD5E1] px-2.5 py-2 text-right font-semibold">Req. Qty (kg)</th>
-                  <th className="border border-[#CBD5E1] px-2.5 py-2 text-right font-semibold">Issued Qty (kg)</th>
-                  {isMultiLine && (
-                    <th className="border border-[#CBD5E1] px-2.5 py-2 text-left font-semibold">Status</th>
-                  )}
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-left font-semibold whitespace-nowrap">Order Number</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-left font-semibold whitespace-nowrap">Fabric Type</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-left font-semibold whitespace-nowrap">Yarn Count</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-left font-semibold whitespace-nowrap">Yarn Lot</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-left font-semibold whitespace-nowrap">Spinner</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-right font-semibold whitespace-nowrap">Req. Qty (kg)</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-right font-semibold whitespace-nowrap">Issued Qty (kg)</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-center font-semibold whitespace-nowrap w-20">ID</th>
+                  <th className="border border-[#CBD5E1] px-2 py-2 text-left font-semibold whitespace-nowrap w-28">Location Name</th>
                 </tr>
               </thead>
               <tbody>
-                {lines.map((row, idx) => (
+                {lines.map((row) => (
                   <tr key={row.id}>
-                    {isMultiLine && (
-                      <td className="border border-[#CBD5E1] px-2 py-2.5 text-center font-mono text-[#475569]">
-                        {row.line_no ?? idx + 1}
-                      </td>
-                    )}
-                    {isMultiLine && (
-                      <td className="border border-[#CBD5E1] px-2.5 py-2.5 font-mono font-medium">
-                        {row.allocated_order_wa}
-                      </td>
-                    )}
-                    {isMultiLine && (
-                      <td className="border border-[#CBD5E1] px-2.5 py-2.5">{row.fabric_type}</td>
-                    )}
-                    <td className="border border-[#CBD5E1] px-2.5 py-2.5 font-mono">{row.physical_count}</td>
-                    <td className="border border-[#CBD5E1] px-2.5 py-2.5 font-mono">{row.physical_lot}</td>
-                    <td className="border border-[#CBD5E1] px-2.5 py-2.5">{row.spinner}</td>
-                    <td className="border border-[#CBD5E1] px-2.5 py-2.5 text-right font-mono font-semibold tabular-nums">
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 font-mono font-medium whitespace-nowrap">
+                      {row.allocated_order_wa}
+                    </td>
+                    <td className="border border-[#CBD5E1] px-2 py-2.5">{row.fabric_type}</td>
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 font-mono whitespace-nowrap">
+                      {row.physical_count}
+                    </td>
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 font-mono whitespace-nowrap">
+                      {row.physical_lot}
+                    </td>
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 whitespace-nowrap">
+                      {row.spinner}
+                    </td>
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
                       {formatQty(row.required_qty)}
                     </td>
-                    <td className="border border-[#CBD5E1] px-2.5 py-2.5 text-right font-mono tabular-nums">
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                       {row.issued_qty > 0 ? formatQty(row.issued_qty) : '—'}
                     </td>
-                    {isMultiLine && (
-                      <td className="border border-[#CBD5E1] px-2.5 py-2.5 text-[11px]">{row.status}</td>
-                    )}
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 min-w-[72px]">&nbsp;</td>
+                    <td className="border border-[#CBD5E1] px-2 py-2.5 min-w-[100px]">&nbsp;</td>
                   </tr>
                 ))}
               </tbody>
               {isMultiLine && (
                 <tfoot>
                   <tr className="bg-[#F8FAFC] font-semibold">
-                    <td colSpan={6} className="border border-[#CBD5E1] px-2.5 py-2 text-right">
+                    <td colSpan={5} className="border border-[#CBD5E1] px-2 py-2 text-right">
                       Total ({lines.length} Orders)
                     </td>
-                    <td className="border border-[#CBD5E1] px-2.5 py-2 text-right font-mono tabular-nums">
+                    <td className="border border-[#CBD5E1] px-2 py-2 text-right font-mono tabular-nums whitespace-nowrap">
                       {formatQty(totals.reqSum)}
                     </td>
-                    <td className="border border-[#CBD5E1] px-2.5 py-2 text-right font-mono tabular-nums">
+                    <td className="border border-[#CBD5E1] px-2 py-2 text-right font-mono tabular-nums whitespace-nowrap">
                       {totals.issSum > 0 ? formatQty(totals.issSum) : '—'}
                     </td>
-                    <td className="border border-[#CBD5E1] px-2.5 py-2" />
+                    <td className="border border-[#CBD5E1] px-2 py-2" />
+                    <td className="border border-[#CBD5E1] px-2 py-2" />
                   </tr>
                 </tfoot>
               )}
