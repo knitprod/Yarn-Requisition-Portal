@@ -289,7 +289,6 @@ BEGIN
     user_name,
     designation,
     assigned_unit,
-    password_hash,
     user_type,
     phone_number,
     status,
@@ -300,7 +299,6 @@ BEGIN
     trim(p_user_name),
     trim(COALESCE(p_designation, '')),
     trim(COALESCE(p_assigned_unit, '')),
-    NULL,
     p_user_type,
     trim(COALESCE(p_phone_number, '')),
     COALESCE(p_status, 'Active'),
@@ -454,8 +452,7 @@ BEGIN
     user_type = p_user_type,
     phone_number = trim(COALESCE(p_phone_number, '')),
     status = p_status,
-    permissions = COALESCE(p_permissions, ARRAY[]::text[]),
-    password_hash = CASE WHEN v_pw_changed THEN NULL ELSE password_hash END
+    permissions = COALESCE(p_permissions, ARRAY[]::text[])
   WHERE id = p_id
   RETURNING * INTO v_updated;
 
@@ -790,7 +787,7 @@ END $$;
 --   );
 --
 --   UPDATE public.app_users
---   SET auth_user_id = v_uid, password_hash = NULL
+--   SET auth_user_id = v_uid
 --   WHERE user_id = v_clean_id;
 --
 --   GET DIAGNOSTICS v_rows = ROW_COUNT;
