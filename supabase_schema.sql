@@ -969,11 +969,12 @@ BEGIN
   -- Serialize challan number generation for today
   PERFORM pg_advisory_xact_lock(hashtext('yr_chl_seq_' || to_char(v_today, 'YYYYMMDD')));
 
-  v_prefix := 'CHL-' || to_char(v_today, 'YYYYMMDD') || '-';
-  SELECT COALESCE(MAX(NULLIF(regexp_replace(challan_no, '^' || v_prefix, ''), '')::integer), 0) + 1
+  v_prefix := to_char(v_today, 'YYYYMMDD') || '-';
+  SELECT COALESCE(MAX(NULLIF(regexp_replace(challan_no, '^(CHL-)?' || v_prefix, ''), '')::integer), 0) + 1
     INTO v_seq
   FROM public.requisitions
-  WHERE challan_no LIKE v_prefix || '%';
+  WHERE challan_no LIKE v_prefix || '%'
+     OR challan_no LIKE 'CHL-' || v_prefix || '%';
 
   v_challan_no := v_prefix || lpad(v_seq::text, 3, '0');
 
@@ -1675,11 +1676,12 @@ BEGIN
   -- Serialize challan number generation once for all lines in this batch
   PERFORM pg_advisory_xact_lock(hashtext('yr_chl_seq_' || to_char(v_today, 'YYYYMMDD')));
 
-  v_prefix := 'CHL-' || to_char(v_today, 'YYYYMMDD') || '-';
-  SELECT COALESCE(MAX(NULLIF(regexp_replace(challan_no, '^' || v_prefix, ''), '')::integer), 0) + 1
+  v_prefix := to_char(v_today, 'YYYYMMDD') || '-';
+  SELECT COALESCE(MAX(NULLIF(regexp_replace(challan_no, '^(CHL-)?' || v_prefix, ''), '')::integer), 0) + 1
     INTO v_seq
   FROM public.requisitions
-  WHERE challan_no LIKE v_prefix || '%';
+  WHERE challan_no LIKE v_prefix || '%'
+     OR challan_no LIKE 'CHL-' || v_prefix || '%';
 
   v_challan_no := v_prefix || lpad(v_seq::text, 3, '0');
 

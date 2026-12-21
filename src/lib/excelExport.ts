@@ -1,3 +1,4 @@
+import { formatMrsNo } from './date';
 import { loadSheetJS } from './sheetLoader';
 import type { RequisitionRow } from '../types';
 
@@ -8,7 +9,7 @@ export async function exportRequisitionsToExcel(
   const XLSX = await loadSheetJS();
 
   const records = rows.map((r) => ({
-    'Challan No': r.challan_no,
+    'MRS No': formatMrsNo(r.challan_no),
     Date: r.created_date,
     'Requester Name': r.requester_name,
     'Assigned Unit': r.assigned_unit || '',

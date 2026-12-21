@@ -9,7 +9,7 @@ import {
   type RequisitionFilterState,
 } from './RequisitionFilterBar';
 import { exportRequisitionsToExcel } from '../lib/excelExport';
-import { formatQty, getDhakaToday } from '../lib/date';
+import { formatMrsNo, formatQty, getDhakaToday } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
 import {
   isAdminRole,
@@ -388,7 +388,7 @@ export function StoreIssueView({
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold text-[#475569]">
-                <th className="px-4 py-2.5 whitespace-nowrap">Challan No</th>
+                <th className="px-4 py-2.5 whitespace-nowrap">MRS No</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">Req. Date</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">Requester / Unit</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">Order WA</th>
@@ -429,7 +429,7 @@ export function StoreIssueView({
                   return (
                     <tr key={row.id} className="hover:bg-[#F8FAFC]">
                       <td className="px-4 py-2.5 font-mono font-medium text-[#0F172A] whitespace-nowrap">
-                        <div>{row.challan_no}</div>
+                        <div>{formatMrsNo(row.challan_no)}</div>
                         {totalLines > 1 && (
                           <div className="text-[10px] font-normal text-[#64748B] tabular-nums">
                             Line {row.line_no ?? 1}/{totalLines}

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Printer, X } from 'lucide-react';
-import { formatQty } from '../lib/date';
+import { formatMrsNo, formatQty } from '../lib/date';
 import { requireSupabase } from '../lib/supabase';
 import type { RequisitionRow } from '../types';
 
@@ -171,7 +171,7 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
                 <div>
                   <span className="font-semibold">MRS No:-</span>{' '}
                   <span className="font-mono font-semibold tabular-nums">
-                    {requisition.challan_no}
+                    {formatMrsNo(requisition.challan_no)}
                   </span>
                 </div>
                 <div>

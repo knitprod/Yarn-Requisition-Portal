@@ -115,14 +115,14 @@ export function RequisitionFilterBar({
 
         <div>
           <label htmlFor={`${idPrefix}-f-challan`} className="block text-[11px] font-medium text-[#475569]">
-            Challan No
+            MRS No
           </label>
           <input
             id={`${idPrefix}-f-challan`}
             type="search"
             value={value.challan}
             onChange={(e) => setField('challan', e.target.value)}
-            placeholder="e.g. CHL-20261219"
+            placeholder="e.g. 20261221-001"
             className="mt-1 w-full rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 font-mono text-xs text-[#0F172A] placeholder:font-sans placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
           />
         </div>

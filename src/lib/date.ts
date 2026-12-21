@@ -23,6 +23,10 @@ export function formatQty(value: number | string | null | undefined): string {
   });
 }
 
+export function formatMrsNo(value: string | null | undefined): string {
+  return String(value ?? '').replace(/^CHL-/i, '');
+}
+
 export function formatDateTimeDhaka(iso: string | null | undefined): string {
   if (!iso) return '—';
   const dt = new Date(iso);

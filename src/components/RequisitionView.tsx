@@ -10,7 +10,7 @@ import {
   type RequisitionFilterState,
 } from './RequisitionFilterBar';
 import { exportRequisitionsToExcel } from '../lib/excelExport';
-import { formatQty, getDhakaToday } from '../lib/date';
+import { formatMrsNo, formatQty, getDhakaToday } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
 import {
   isSuperAdminUser,
@@ -1010,7 +1010,7 @@ export function RequisitionView({
                   <div className="flex items-center gap-2 font-medium">
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
                     <span>
-                      Submitted <span className="font-mono font-semibold">{reqSuccess.challanNo}</span> with{' '}
+                      Submitted <span className="font-mono font-semibold">{formatMrsNo(reqSuccess.challanNo)}</span> with{' '}
                       <span className="font-mono">{reqSuccess.count}</span> order line{reqSuccess.count === 1 ? '' : 's'} · Total{' '}
                       <span className="font-mono">{formatQty(reqSuccess.totalQty)} kg</span> (Pending Approval).
                     </span>
@@ -1100,7 +1100,7 @@ export function RequisitionView({
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold text-[#475569]">
-                    <th className="px-4 py-2.5 whitespace-nowrap">Challan No</th>
+                    <th className="px-4 py-2.5 whitespace-nowrap">MRS No</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Date</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Order WA</th>
                     <th className="px-4 py-2.5 whitespace-nowrap">Count / Lot</th>
@@ -1129,7 +1129,7 @@ export function RequisitionView({
                       return (
                         <tr key={req.id} className="hover:bg-[#F8FAFC]">
                           <td className="px-4 py-2.5 font-mono font-medium text-[#0F172A] whitespace-nowrap">
-                            <div>{req.challan_no}</div>
+                            <div>{formatMrsNo(req.challan_no)}</div>
                             {totalLines > 1 && (
                               <div className="text-[10px] font-normal text-[#64748B] tabular-nums">
                                 Line {req.line_no ?? 1}/{totalLines}
