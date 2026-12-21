@@ -8,8 +8,8 @@
 --      - Turn "Confirm email" OFF (users log in with User ID + password only).
 --      - Turn "Allow new users to sign up" OFF (only Admins create accounts).
 --   2. Run this entire script in Supabase SQL Editor.
---   3. Create or link your initial Super Admin account using the commented block
---      at the bottom of this script (Section 7), replacing <...> placeholders.
+--   3. Create or link your initial Super Admin account by uncommenting the
+--      DO $$ ... END $$; block in Section 7 and replacing the two quoted values.
 --   4. Sign in to the portal as your Super Admin, verify all modules work, and
 --      reset passwords for any existing team members in Admin Panel (which
 --      creates their Supabase Auth login automatically if linked, or recreate
@@ -26,8 +26,18 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 ALTER TABLE public.app_users
   ADD COLUMN IF NOT EXISTS auth_user_id uuid UNIQUE REFERENCES auth.users(id) ON DELETE SET NULL;
 
-ALTER TABLE public.app_users
-  ALTER COLUMN password_hash DROP NOT NULL;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'app_users'
+      AND column_name = 'password_hash'
+  ) THEN
+    ALTER TABLE public.app_users ALTER COLUMN password_hash DROP NOT NULL;
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_app_users_auth_user_id
   ON public.app_users (auth_user_id);
@@ -715,6 +725,12 @@ BEGIN
     JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public'
       AND p.prokind = 'f'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pg_depend d
+        WHERE d.objid = p.oid
+          AND d.deptype = 'e'
+      )
   LOOP
     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, anon;', r.sig);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO authenticated;', r.sig);
@@ -724,29 +740,47 @@ END $$;
 -- -----------------------------------------------------------------------------
 -- 7. BOOTSTRAP / LINK YOUR INITIAL SUPER ADMIN (RUN MANUALLY IN SQL EDITOR)
 -- -----------------------------------------------------------------------------
--- Replace <YOUR_SUPER_ADMIN_ID> with the exact lowercase user_id of your
--- existing Super Admin row in public.app_users, and <YOUR_STRONG_PASSWORD>
--- with a strong password (min 6 characters).
+-- Remove the leading "-- " from the DO $$ ... END $$; block below, then replace
+-- the two values inside quotes ONLY (do NOT add < > brackets):
+--   - v_user_id: exact lowercase user_id of your existing Super Admin row in public.app_users
+--   - v_password: a new strong password (minimum 6 characters)
 --
 -- DO $$
 -- DECLARE
---   v_user_id text := '<YOUR_SUPER_ADMIN_ID>';
---   v_password text := '<YOUR_STRONG_PASSWORD>';
---   v_email text := lower(regexp_replace(v_user_id, '\s+', '', 'g')) || '@yarnportal.local';
+--   v_user_id text := 'REPLACE_WITH_YOUR_USER_ID';
+--   v_password text := 'REPLACE_WITH_NEW_PASSWORD';
+--   v_clean_id text := lower(regexp_replace(v_user_id, '\s+', '', 'g'));
+--   v_email text := v_clean_id || '@yarnportal.local';
 --   v_uid uuid := gen_random_uuid();
+--   v_rows integer;
 -- BEGIN
+--   PERFORM set_config('search_path', 'public, auth, extensions', true);
+--
+--   IF v_clean_id = '' OR v_clean_id = 'replace_with_your_user_id' THEN
+--     RAISE EXCEPTION 'Replace REPLACE_WITH_YOUR_USER_ID with your real app_users.user_id first.';
+--   END IF;
+--
+--   IF v_password = 'REPLACE_WITH_NEW_PASSWORD' OR length(v_password) < 6 THEN
+--     RAISE EXCEPTION 'Replace REPLACE_WITH_NEW_PASSWORD with a new password (min 6 characters).';
+--   END IF;
+--
+--   -- Remove any earlier broken attempt for this same user_id
+--   DELETE FROM auth.users
+--   WHERE email IN (v_email, '<' || v_clean_id || '>@yarnportal.local');
+--
 --   INSERT INTO auth.users (
 --     instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
 --     confirmation_token, recovery_token, email_change_token_new, email_change,
 --     raw_app_meta_data, raw_user_meta_data, created_at, updated_at
 --   ) VALUES (
 --     '00000000-0000-0000-0000-000000000000', v_uid, 'authenticated', 'authenticated',
---     v_email, extensions.crypt(v_password, extensions.gen_salt('bf')), now(),
+--     v_email, crypt(v_password, gen_salt('bf')), now(),
 --     '', '', '', '',
 --     '{"provider":"email","providers":["email"]}'::jsonb,
---     jsonb_build_object('user_id', v_user_id),
+--     jsonb_build_object('user_id', v_clean_id),
 --     now(), now()
 --   );
+--
 --   INSERT INTO auth.identities (
 --     id, user_id, identity_data, provider, provider_id, last_sign_in_at, created_at, updated_at
 --   ) VALUES (
@@ -754,9 +788,15 @@ END $$;
 --     jsonb_build_object('sub', v_uid::text, 'email', v_email, 'email_verified', true),
 --     'email', v_uid::text, now(), now(), now()
 --   );
+--
 --   UPDATE public.app_users
 --   SET auth_user_id = v_uid, password_hash = NULL
---   WHERE user_id = lower(regexp_replace(v_user_id, '\s+', '', 'g'));
+--   WHERE user_id = v_clean_id;
+--
+--   GET DIAGNOSTICS v_rows = ROW_COUNT;
+--   IF v_rows = 0 THEN
+--     RAISE EXCEPTION 'No row found in public.app_users with user_id = "%". Check app_users first.', v_clean_id;
+--   END IF;
 -- END $$;
 --
 -- OPTIONAL FINAL STEP (run ONLY after signing in successfully and resetting
