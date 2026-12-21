@@ -65,8 +65,8 @@ export const isSupabaseConfigured = supabaseConfigStatus.configured;
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(parsedUrl.url, normalizedAnonKey, {
       auth: {
-        persistSession: false,
-        autoRefreshToken: false,
+        persistSession: true,
+        autoRefreshToken: true,
         detectSessionInUrl: false,
       },
     })

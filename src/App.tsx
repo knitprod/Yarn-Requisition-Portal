@@ -22,7 +22,7 @@ import { DatabaseStatusView } from './components/DatabaseStatusView';
 import { ChallanPrintModal } from './components/ChallanPrintModal';
 import { getDhakaToday } from './lib/date';
 import { clearStockCache, readStockCache, writeStockCache } from './lib/stockCache';
-import { extractSupabaseError, requireSupabase } from './lib/supabase';
+import { extractSupabaseError, isSupabaseConfigured, requireSupabase } from './lib/supabase';
 import type { ParsedStockInsertRow } from './lib/sheetParser';
 import { isSuperAdminUser, type AppUser, type ModuleKey, type RequisitionRow, type StockCombination } from './types';
 
@@ -110,82 +110,45 @@ function parseComboTuples(rawRows: unknown[], fallbackDate: string | null): Stoc
     });
 }
 
-const SESSION_STORAGE_KEY = 'yarn_portal_session_v1';
+const ACTIVE_TAB_KEY = 'yarn_portal_active_tab_v1';
+const LEGACY_SESSION_KEY = 'yarn_portal_session_v1';
 
-interface StoredSession {
-  user: AppUser;
-  activeTab: ActiveRouteKey;
-}
-
-function readStoredSession(): StoredSession | null {
+function readStoredTab(): ActiveRouteKey {
   try {
-    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredSession>;
-    if (!parsed?.user?.user_id || !parsed.user.user_name) return null;
+    // Clean up legacy localStorage user profile cache from before Supabase Auth migration
+    window.localStorage.removeItem(LEGACY_SESSION_KEY);
+    const raw = window.sessionStorage.getItem(ACTIVE_TAB_KEY) as ActiveRouteKey | null;
+    if (!raw) return 'dashboard';
     const validTabs = new Set<ActiveRouteKey>(NAV_ITEMS.map((n) => n.key));
-    const user = parsed.user;
-    const canAccessDbStatus = isSuperAdminUser(user);
-    const perms = new Set(Array.isArray(user.permissions) ? user.permissions : []);
-    let tab: ActiveRouteKey =
-      parsed.activeTab && validTabs.has(parsed.activeTab) ? parsed.activeTab : 'dashboard';
-    if (tab === 'db_status' && !canAccessDbStatus) tab = 'dashboard';
-    if (tab !== 'db_status' && tab !== 'dashboard' && perms.size > 0 && !perms.has(tab)) {
-      const firstAllowed = NAV_ITEMS.find((item) => item.alwaysVisible || (!item.superAdminOnly && perms.has(item.key as ModuleKey)));
-      tab = firstAllowed?.key ?? 'dashboard';
-    }
-    return {
-      user: {
-        id: String(user.id ?? ''),
-        user_id: String(user.user_id),
-        user_name: String(user.user_name),
-        designation: String(user.designation ?? ''),
-        assigned_unit: String(user.assigned_unit ?? ''),
-        user_type: user.user_type ?? 'Requester',
-        phone_number: String(user.phone_number ?? ''),
-        status: user.status ?? 'Active',
-        permissions: Array.isArray(user.permissions) ? user.permissions : [],
-        created_at: String(user.created_at ?? ''),
-      },
-      activeTab: tab,
-    };
+    return validTabs.has(raw) ? raw : 'dashboard';
   } catch {
-    return null;
+    return 'dashboard';
   }
 }
 
-function writeStoredSession(user: AppUser, activeTab: ActiveRouteKey) {
+function writeStoredTab(tab: ActiveRouteKey) {
   try {
-    const safeUser: AppUser = {
-      id: user.id,
-      user_id: user.user_id,
-      user_name: user.user_name,
-      designation: user.designation,
-      assigned_unit: user.assigned_unit,
-      user_type: user.user_type,
-      phone_number: user.phone_number,
-      status: user.status,
-      permissions: user.permissions,
-      created_at: user.created_at,
-    };
-    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ user: safeUser, activeTab }));
-  } catch {
-    // Ignore storage quota/privacy mode errors
-  }
-}
-
-function clearStoredSession() {
-  try {
-    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    window.sessionStorage.setItem(ACTIVE_TAB_KEY, tab);
   } catch {
     // Ignore storage errors
   }
 }
 
+function resolveAllowedTab(user: AppUser, desired: ActiveRouteKey): ActiveRouteKey {
+  if (desired === 'dashboard') return 'dashboard';
+  if (desired === 'db_status') return isSuperAdminUser(user) ? 'db_status' : 'dashboard';
+  const perms = new Set(Array.isArray(user.permissions) ? user.permissions : []);
+  if (perms.has(desired)) return desired;
+  const firstAllowed = NAV_ITEMS.find(
+    (item) => item.alwaysVisible || (!item.superAdminOnly && perms.has(item.key as ModuleKey))
+  );
+  return firstAllowed?.key ?? 'dashboard';
+}
+
 export default function App() {
-  const [initialSession] = useState<StoredSession | null>(() => readStoredSession());
-  const [currentUser, setCurrentUser] = useState<AppUser | null>(initialSession?.user ?? null);
-  const [activeTab, setActiveTab] = useState<ActiveRouteKey>(initialSession?.activeTab ?? 'dashboard');
+  const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
+  const [activeTab, setActiveTab] = useState<ActiveRouteKey>(() => readStoredTab());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Two-tier browser-cached stock index:
@@ -804,90 +767,119 @@ export default function App() {
     void refreshStockMeta(false, false);
   }, [currentUserId, refreshStockMeta]);
 
-  // Persist non-sensitive session profile and current tab across browser refreshes
+  // Persist only the active tab label (never user identity or role)
   useEffect(() => {
     if (!currentUser) return;
-    writeStoredSession(currentUser, activeTab);
+    writeStoredTab(activeTab);
   }, [currentUser, activeTab]);
 
-  // Silently verify restored session account is still Active & sync any role/permission updates
+  // Restore verified session exclusively from Supabase Auth + server-side get_my_profile() RPC
   useEffect(() => {
-    if (!initialSession?.user.user_id) return;
+    if (!isSupabaseConfigured) {
+      setAuthReady(true);
+      return;
+    }
+
     let cancelled = false;
-    (async () => {
+    const client = requireSupabase();
+
+    async function loadVerifiedProfile() {
       try {
-        const client = requireSupabase();
-        const { data, error } = await client
-          .from('app_users')
-          .select('id, user_id, user_name, designation, assigned_unit, user_type, phone_number, status, permissions, created_at')
-          .eq('user_id', initialSession.user.user_id)
-          .maybeSingle();
-        if (cancelled || error) return;
-        if (!data || data.status !== 'Active') {
-          clearStoredSession();
-          setCurrentUser(null);
+        const { data: sessionRes } = await client.auth.getSession();
+        if (!sessionRes.session) {
+          if (!cancelled) {
+            setCurrentUser(null);
+            setAuthReady(true);
+          }
           return;
         }
-        const refreshed: AppUser = {
-          id: String(data.id ?? ''),
-          user_id: String(data.user_id),
-          user_name: String(data.user_name ?? data.user_id),
-          designation: String(data.designation ?? ''),
-          assigned_unit: String(data.assigned_unit ?? ''),
-          user_type: (data.user_type as AppUser['user_type']) ?? 'Requester',
-          phone_number: String(data.phone_number ?? ''),
+
+        const { data: profileData, error } = await client.rpc('get_my_profile');
+        if (cancelled) return;
+        const u = profileData as Partial<AppUser> | null;
+        if (error || !u || !u.id || u.status !== 'Active') {
+          await client.auth.signOut();
+          if (!cancelled) {
+            setCurrentUser(null);
+            setAuthReady(true);
+          }
+          return;
+        }
+
+        const verifiedUser: AppUser = {
+          id: String(u.id),
+          user_id: String(u.user_id ?? ''),
+          user_name: String(u.user_name ?? u.user_id ?? ''),
+          designation: String(u.designation ?? ''),
+          assigned_unit: String(u.assigned_unit ?? ''),
+          user_type: (u.user_type as AppUser['user_type']) ?? 'Requester',
+          phone_number: String(u.phone_number ?? ''),
           status: 'Active',
-          permissions: Array.isArray(data.permissions) ? (data.permissions as ModuleKey[]) : [],
-          created_at: String(data.created_at ?? ''),
+          permissions: Array.isArray(u.permissions) ? (u.permissions as ModuleKey[]) : [],
+          created_at: String(u.created_at ?? ''),
         };
-        setCurrentUser(refreshed);
-        const canAccessDbStatus = isSuperAdminUser(refreshed);
-        const perms = new Set(refreshed.permissions);
-        setActiveTab((prevTab) => {
-          if (prevTab === 'dashboard') return prevTab;
-          if (prevTab === 'db_status' && canAccessDbStatus) return prevTab;
-          if (prevTab !== 'db_status' && perms.has(prevTab)) return prevTab;
-          return 'dashboard';
-        });
+
+        setCurrentUser(verifiedUser);
+        setActiveTab((prev) => resolveAllowedTab(verifiedUser, prev));
       } catch {
-        // Keep restored session on transient network failure
+        if (!cancelled) {
+          setCurrentUser(null);
+        }
+      } finally {
+        if (!cancelled) {
+          setAuthReady(true);
+        }
       }
-    })();
+    }
+
+    void loadVerifiedProfile();
+
+    const { data: listener } = client.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_OUT') {
+        setCurrentUser(null);
+        setPrintingChallan(null);
+      }
+    });
+
     return () => {
       cancelled = true;
+      listener.subscription.unsubscribe();
     };
-  }, [initialSession]);
+  }, []);
 
   function handleLoginSuccess(user: AppUser) {
     setCurrentUser(user);
     const nextTab: ActiveRouteKey = 'dashboard';
     setActiveTab(nextTab);
-    writeStoredSession(user, nextTab);
+    writeStoredTab(nextTab);
   }
 
   function handleCurrentUserUpdated(updated: AppUser) {
     setCurrentUser(updated);
-    const canAccessDbStatus = isSuperAdminUser(updated);
-    if (activeTab === 'dashboard' || (activeTab === 'db_status' && canAccessDbStatus)) {
-      writeStoredSession(updated, activeTab);
-      return;
+    const allowed = resolveAllowedTab(updated, activeTab);
+    if (allowed !== activeTab) {
+      setActiveTab(allowed);
     }
-    const perms = new Set(updated.permissions ?? []);
-    if (activeTab === 'db_status' || !perms.has(activeTab)) {
-      const nextTab: ActiveRouteKey = 'dashboard';
-      setActiveTab(nextTab);
-      writeStoredSession(updated, nextTab);
-    } else {
-      writeStoredSession(updated, activeTab);
-    }
+    writeStoredTab(allowed);
   }
 
   function handleLogout() {
-    clearStoredSession();
+    if (isSupabaseConfigured) {
+      void requireSupabase().auth.signOut();
+    }
     setCurrentUser(null);
     setPrintingChallan(null);
     setMetaError(null);
     setMobileMenuOpen(false);
+    writeStoredTab('dashboard');
+  }
+
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F7F8FA] text-xs text-[#64748B]">
+        Verifying session...
+      </div>
+    );
   }
 
   if (!currentUser) {

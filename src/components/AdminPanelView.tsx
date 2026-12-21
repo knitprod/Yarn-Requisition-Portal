@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, UserPlus, AlertCircle, CheckCircle2, Pencil, Trash2 } from 'lucide-react';
 import { StatusText } from './StatusText';
-import { normalizeUserId, sha256Hex } from '../lib/crypto';
+import { normalizeUserId } from '../lib/crypto';
 import { formatDateTimeDhaka } from '../lib/date';
 import { extractSupabaseError, requireSupabase } from '../lib/supabase';
 import {
@@ -148,15 +148,10 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
     setMessage(null);
     try {
       const client = requireSupabase();
-      const { error } = await client.from('app_users').delete().eq('id', u.id);
-      if (error) throw error;
-
-      await client.from('audit_log').insert({
-        action: 'User Deleted (Super Admin)',
-        actor: currentUser.user_name,
-        reference: u.user_id,
-        details: `Deleted ${u.user_name} (${u.user_type}, ${u.assigned_unit || 'No unit'})`,
+      const { error } = await client.rpc('admin_delete_user', {
+        p_id: u.id,
       });
+      if (error) throw error;
 
       if (form.id === u.id) {
         setForm(EMPTY_FORM);
@@ -201,12 +196,12 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
       setMessage({ type: 'err', text: 'User Name is required.' });
       return;
     }
-    if (!isEditing && form.password.length < 4) {
-      setMessage({ type: 'err', text: 'Password is required for new users (minimum 4 characters).' });
+    if (!isEditing && form.password.length < 6) {
+      setMessage({ type: 'err', text: 'Password is required for new users (minimum 6 characters).' });
       return;
     }
-    if (isEditing && form.password.length > 0 && form.password.length < 4) {
-      setMessage({ type: 'err', text: 'New password must be at least 4 characters (or leave blank to keep existing).' });
+    if (isEditing && form.password.length > 0 && form.password.length < 6) {
+      setMessage({ type: 'err', text: 'New password must be at least 6 characters (or leave blank to keep existing).' });
       return;
     }
     if (form.permissions.length === 0) {
@@ -221,40 +216,24 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
     setSaving(true);
     try {
       const client = requireSupabase();
-      const basePayload = {
-        user_id: cleanId,
-        user_name: form.user_name.trim(),
-        designation: form.designation.trim(),
-        assigned_unit: form.assigned_unit.trim(),
-        user_type: form.user_type,
-        phone_number: form.phone_number.trim(),
-        status: form.status,
-        permissions: form.permissions,
-      };
 
       if (isEditing && form.id) {
-        // Leaving password blank preserves existing hash
-        const updatePayload: Record<string, unknown> = { ...basePayload };
-        if (form.password.length > 0) {
-          updatePayload.password_hash = await sha256Hex(form.password);
-        }
-
-        const { data, error } = await client
-          .from('app_users')
-          .update(updatePayload)
-          .eq('id', form.id)
-          .select('id, user_id, user_name, designation, assigned_unit, user_type, phone_number, status, permissions, created_at')
-          .single();
+        const { data, error } = await client.rpc('admin_update_user', {
+          p_id: form.id,
+          p_user_id: cleanId,
+          p_user_name: form.user_name.trim(),
+          p_designation: form.designation.trim(),
+          p_assigned_unit: form.assigned_unit.trim(),
+          p_user_type: form.user_type,
+          p_phone_number: form.phone_number.trim(),
+          p_status: form.status,
+          p_permissions: form.permissions,
+          p_new_password: form.password.length > 0 ? form.password : null,
+        });
 
         if (error) throw error;
 
         const updatedUser = data as AppUser;
-        await client.from('audit_log').insert({
-          action: 'User Updated',
-          actor: currentUser.user_name,
-          reference: updatedUser.user_id,
-          details: `Updated ${updatedUser.user_name} (${updatedUser.user_type}, ${updatedUser.status}) | Permissions: ${updatedUser.permissions.join(', ')}${form.password.length > 0 ? ' | Password reset' : ''}`,
-        });
 
         // Update header & visible sidebar tabs immediately if editing own account
         if (updatedUser.id === currentUser.id) {
@@ -266,26 +245,21 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
           text: `Saved changes for user "${updatedUser.user_id}"${updatedUser.id === currentUser.id ? ' (your active session has been updated).' : '.'}`,
         });
       } else {
-        const passwordHash = await sha256Hex(form.password);
-        const { data, error } = await client
-          .from('app_users')
-          .insert({
-            ...basePayload,
-            password_hash: passwordHash,
-          })
-          .select('id, user_id, user_name, designation, assigned_unit, user_type, phone_number, status, permissions, created_at')
-          .single();
+        const { data, error } = await client.rpc('admin_create_user', {
+          p_user_id: cleanId,
+          p_user_name: form.user_name.trim(),
+          p_designation: form.designation.trim(),
+          p_assigned_unit: form.assigned_unit.trim(),
+          p_user_type: form.user_type,
+          p_phone_number: form.phone_number.trim(),
+          p_status: form.status,
+          p_permissions: form.permissions,
+          p_password: form.password,
+        });
 
         if (error) throw error;
 
         const createdUser = data as AppUser;
-        await client.from('audit_log').insert({
-          action: 'User Created',
-          actor: currentUser.user_name,
-          reference: createdUser.user_id,
-          details: `Created ${createdUser.user_name} (${createdUser.user_type}, ${createdUser.status}) | Permissions: ${createdUser.permissions.join(', ')}`,
-        });
-
         setMessage({ type: 'ok', text: `Created user account "${createdUser.user_id}".` });
       }
 
@@ -493,7 +467,7 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
                     required={!isEditing}
                     value={form.password}
                     onChange={(e) => setForm((p) => ({ ...p, password: e.target.value }))}
-                    placeholder={isEditing ? 'Leave blank to keep current' : 'Min 4 characters'}
+                    placeholder={isEditing ? 'Leave blank to keep current' : 'Min 6 characters'}
                     className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
                   />
                 </div>

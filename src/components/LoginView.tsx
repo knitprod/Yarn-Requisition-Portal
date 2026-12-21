@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Lock, AlertCircle, Database } from 'lucide-react';
-import { normalizeUserId, sha256Hex } from '../lib/crypto';
+import { normalizeUserId, userIdToAuthEmail } from '../lib/crypto';
 import { extractSupabaseError, isSupabaseConfigured, requireSupabase, supabaseConfigStatus } from '../lib/supabase';
 import type { AppUser, ModuleKey } from '../types';
 
@@ -34,50 +34,67 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
     setSubmitting(true);
     try {
       const client = requireSupabase();
-      const passwordHash = await sha256Hex(rawPassword);
+      const email = userIdToAuthEmail(normalizedId);
 
-      const { data, error: rpcError } = await client.rpc('login_user', {
-        p_user_id: normalizedId,
-        p_password_hash: passwordHash,
+      const { error: authError } = await client.auth.signInWithPassword({
+        email,
+        password: rawPassword,
       });
-
-      if (rpcError) {
-        throw rpcError;
-      }
-
-      const payload = data as { ok?: boolean; error?: string; user?: Partial<AppUser> } | null;
-      if (!payload?.ok || !payload.user) {
-        if (passwordRef.current) {
-          passwordRef.current.value = '';
-        }
-        setError(payload?.error || 'Invalid User ID or password.');
-        return;
-      }
 
       if (passwordRef.current) {
         passwordRef.current.value = '';
       }
 
-      const u = payload.user;
+      if (authError) {
+        setError('Invalid User ID or password.');
+        return;
+      }
+
+      const { data: profileData, error: profileError } = await client.rpc('get_my_profile');
+      if (profileError) {
+        await client.auth.signOut();
+        throw profileError;
+      }
+
+      const u = profileData as Partial<AppUser> | null;
+      if (!u || !u.id) {
+        await client.auth.signOut();
+        setError('Account is not linked to an active portal profile. Contact an administrator.');
+        return;
+      }
+
+      if (u.status !== 'Active') {
+        await client.auth.signOut();
+        setError('This account is inactive. Contact an administrator.');
+        return;
+      }
+
       const appUser: AppUser = {
-        id: String(u.id ?? ''),
+        id: String(u.id),
         user_id: String(u.user_id ?? normalizedId),
         user_name: String(u.user_name ?? normalizedId),
         designation: String(u.designation ?? ''),
         assigned_unit: String(u.assigned_unit ?? ''),
         user_type: (u.user_type as AppUser['user_type']) ?? 'Requester',
         phone_number: String(u.phone_number ?? ''),
-        status: (u.status as AppUser['status']) ?? 'Active',
+        status: 'Active',
         permissions: Array.isArray(u.permissions) ? (u.permissions as ModuleKey[]) : ['summary', 'requisition'],
         created_at: String(u.created_at ?? ''),
       };
+
+      void client.from('audit_log').insert({
+        action: 'User Login',
+        actor: appUser.user_name,
+        reference: appUser.user_id,
+        details: 'Signed in via Supabase Auth',
+      });
 
       onLoginSuccess(appUser);
     } catch (err) {
       if (passwordRef.current) {
         passwordRef.current.value = '';
       }
-      setError(extractSupabaseError(err, 'Unable to sign in. Verify Supabase schema and connection.'));
+      setError(extractSupabaseError(err, 'Unable to sign in. Verify Supabase Auth migration and connection.'));
     } finally {
       setSubmitting(false);
     }

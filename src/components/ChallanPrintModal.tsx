@@ -59,18 +59,16 @@ export function ChallanPrintModal({ requisition, onClose }: ChallanPrintModalPro
             .order('line_no', { ascending: true })
             .order('id', { ascending: true }),
           requisition.requester_name
-            ? client
-                .from('app_users')
-                .select('phone_number')
-                .eq('user_name', requisition.requester_name)
-                .limit(1)
+            ? client.rpc('get_requester_phone', {
+                p_user_name: requisition.requester_name,
+              })
             : Promise.resolve({ data: null, error: null }),
         ]);
         if (!cancelled && !linesRes.error && Array.isArray(linesRes.data) && linesRes.data.length > 0) {
           setLines(linesRes.data as RequisitionRow[]);
         }
-        if (!cancelled && !userRes.error && Array.isArray(userRes.data) && userRes.data.length > 0) {
-          setRequesterPhone(String((userRes.data[0] as { phone_number?: string }).phone_number ?? '').trim());
+        if (!cancelled && !userRes.error && typeof userRes.data === 'string') {
+          setRequesterPhone(userRes.data.trim());
         }
       } catch {
         // Keep the single row fallback if network fetch fails

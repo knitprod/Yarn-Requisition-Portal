@@ -2399,31 +2399,31 @@ $$;
 -- NOTE: For strict production hardening, migrate auth to Supabase Auth JWTs and
 -- replace permissive RLS policies below with role-scoped policies.
 
-GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT USAGE ON SCHEMA public TO authenticated;
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.stock_summary TO anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.requisitions TO anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.returns TO anon, authenticated;
-GRANT SELECT, INSERT ON public.audit_log TO anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.app_users TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.stock_summary TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.requisitions TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.returns TO authenticated;
+GRANT SELECT, INSERT ON public.audit_log TO authenticated;
+GRANT SELECT (id, user_id, user_name, designation, assigned_unit, user_type, phone_number, status, permissions, created_at)
+  ON public.app_users TO authenticated;
 
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
 
-GRANT EXECUTE ON FUNCTION public.dhaka_today() TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_active_stock_date() TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.login_user(text, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_stock_combinations(boolean) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_stock_combinations_json(boolean) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_stock_distinct_orders_json(boolean) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_stock_combinations_for_order(text, boolean) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.submit_requisition(text, text, text, text, text, text, text, numeric, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.submit_requisition_batch(text, text, jsonb, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.approve_requisition(text, text, numeric, text, bigint) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.reject_requisition(text, text, text, bigint) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.issue_from_store(text, text, numeric, text, bigint) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.submit_return(text, text, text, text, text, text, text, numeric, text, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.submit_return_batch(text, text, jsonb, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.confirm_return_received(text, text, numeric, text, bigint) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.dhaka_today() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_active_stock_date() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_stock_combinations(boolean) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_stock_combinations_json(boolean) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_stock_distinct_orders_json(boolean) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_stock_combinations_for_order(text, boolean) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_requisition(text, text, text, text, text, text, text, numeric, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_requisition_batch(text, text, jsonb, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.approve_requisition(text, text, numeric, text, bigint) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.reject_requisition(text, text, text, bigint) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.issue_from_store(text, text, numeric, text, bigint) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_return(text, text, text, text, text, text, text, numeric, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_return_batch(text, text, jsonb, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.confirm_return_received(text, text, numeric, text, bigint) TO authenticated;
 -- 4I. Stock Summary Filtered Subtotals & Distinct Order Statuses (safe for 368k+ rows)
 CREATE OR REPLACE FUNCTION public.get_stock_summary_stats(
   p_upload_date date DEFAULT NULL,
@@ -2497,12 +2497,15 @@ BEGIN
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_dashboard_stock_stats() TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_dashboard_activity(date, text, text) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_stock_summary_stats(date, boolean, text, text, text, text, text) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_dashboard_stock_stats() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_dashboard_activity(date, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_stock_summary_stats(date, boolean, text, text, text, text, text) TO authenticated;
 
--- Row Level Security policies (idempotent — safe to re-run)
--- Required when RLS is enabled on tables in the Supabase dashboard.
+-- -----------------------------------------------------------------------------
+-- Row Level Security policies (Supabase Auth required — zero anon access)
+-- Run supabase_auth_migration.sql to install auth helpers, admin_* RPCs,
+-- and complete role-based RLS policies across all tables and functions.
+-- -----------------------------------------------------------------------------
 ALTER TABLE public.app_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_summary ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.requisitions ENABLE ROW LEVEL SECURITY;
@@ -2510,53 +2513,14 @@ ALTER TABLE public.returns ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.audit_log ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "anon_read_write_stock" ON public.stock_summary;
-CREATE POLICY "anon_read_write_stock"
-  ON public.stock_summary
-  FOR ALL
-  TO anon, authenticated
-  USING (true)
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "anon_read_write_req" ON public.requisitions;
-CREATE POLICY "anon_read_write_req"
-  ON public.requisitions
-  FOR ALL
-  TO anon, authenticated
-  USING (true)
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "anon_read_write_ret" ON public.returns;
-CREATE POLICY "anon_read_write_ret"
-  ON public.returns
-  FOR ALL
-  TO anon, authenticated
-  USING (true)
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "anon_read_audit" ON public.audit_log;
-CREATE POLICY "anon_read_audit"
-  ON public.audit_log
-  FOR SELECT
-  TO anon, authenticated
-  USING (true);
-
 DROP POLICY IF EXISTS "anon_insert_audit" ON public.audit_log;
-CREATE POLICY "anon_insert_audit"
-  ON public.audit_log
-  FOR INSERT
-  TO anon, authenticated
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "anon_manage_users" ON public.app_users;
-CREATE POLICY "anon_manage_users"
-  ON public.app_users
-  FOR ALL
-  TO anon, authenticated
-  USING (true)
-  WITH CHECK (true);
 
--- Optional: raise Supabase default 3s anon query timeout for large stock uploads/queries
+-- Optional: raise Supabase default 3s query timeout for large stock uploads/queries
 -- (Run directly in SQL Editor if direct REST queries still time out.)
--- ALTER ROLE anon SET statement_timeout = '30s';
+-- ALTER ROLE authenticated SET statement_timeout = '30s';
 -- NOTIFY pgrst, 'reload config';
 
