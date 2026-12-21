@@ -14,10 +14,7 @@ export function isSuperAdminUser(
   user?: { user_id?: string | null; user_type?: UserType | null } | null
 ): boolean {
   if (!user) return false;
-  return (
-    user.user_type === 'Super Admin' ||
-    (user.user_id ?? '').trim().toLowerCase() === 'admin'
-  );
+  return user.user_type === 'Super Admin';
 }
 
 export type UserStatus = 'Active' | 'Inactive';

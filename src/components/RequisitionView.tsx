@@ -1021,7 +1021,7 @@ export function RequisitionView({
                     className="inline-flex items-center gap-1.5 rounded-md bg-white px-3 py-1.5 text-xs font-medium text-[#166534] border border-[#86EFAC] hover:bg-[#DCFCE7] whitespace-nowrap shrink-0"
                   >
                     <Printer className="h-3.5 w-3.5" />
-                    Print Challan
+                    Print MRS
                   </button>
                 </div>
               )}

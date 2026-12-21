@@ -1,6 +1,5 @@
-import { useState } from 'react';
-import { Copy, Check, Download, Lock, AlertCircle, Database } from 'lucide-react';
-import schemaSql from '../../supabase_schema.sql?raw';
+import { useRef, useState } from 'react';
+import { Lock, AlertCircle, Database } from 'lucide-react';
 import { normalizeUserId, sha256Hex } from '../lib/crypto';
 import { extractSupabaseError, isSupabaseConfigured, requireSupabase, supabaseConfigStatus } from '../lib/supabase';
 import type { AppUser, ModuleKey } from '../types';
@@ -10,40 +9,24 @@ interface LoginViewProps {
 }
 
 export function LoginView({ onLoginSuccess }: LoginViewProps) {
-  const [userId, setUserId] = useState('');
-  const [password, setPassword] = useState('');
+  const userIdRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedSchema, setCopiedSchema] = useState(false);
-
-  async function handleCopySchema() {
-    try {
-      await navigator.clipboard.writeText(schemaSql);
-      setCopiedSchema(true);
-      setTimeout(() => setCopiedSchema(false), 2000);
-    } catch {
-      setError('Could not copy schema to clipboard. Use the Download SQL button instead.');
-    }
-  }
-
-  function handleDownloadSchema() {
-    const blob = new Blob([schemaSql], { type: 'text/sql;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'supabase_schema.sql';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
 
-    const normalizedId = normalizeUserId(userId);
-    if (!normalizedId || !password) {
+    const rawUserId = userIdRef.current?.value ?? '';
+    const rawPassword = passwordRef.current?.value ?? '';
+    const normalizedId = normalizeUserId(rawUserId);
+
+    if (userIdRef.current) {
+      userIdRef.current.value = normalizedId;
+    }
+
+    if (!normalizedId || !rawPassword) {
       setError('Please enter both User ID and Password.');
       return;
     }
@@ -51,7 +34,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
     setSubmitting(true);
     try {
       const client = requireSupabase();
-      const passwordHash = await sha256Hex(password);
+      const passwordHash = await sha256Hex(rawPassword);
 
       const { data, error: rpcError } = await client.rpc('login_user', {
         p_user_id: normalizedId,
@@ -64,8 +47,15 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
 
       const payload = data as { ok?: boolean; error?: string; user?: Partial<AppUser> } | null;
       if (!payload?.ok || !payload.user) {
+        if (passwordRef.current) {
+          passwordRef.current.value = '';
+        }
         setError(payload?.error || 'Invalid User ID or password.');
         return;
+      }
+
+      if (passwordRef.current) {
+        passwordRef.current.value = '';
       }
 
       const u = payload.user;
@@ -84,6 +74,9 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
 
       onLoginSuccess(appUser);
     } catch (err) {
+      if (passwordRef.current) {
+        passwordRef.current.value = '';
+      }
       setError(extractSupabaseError(err, 'Unable to sign in. Verify Supabase schema and connection.'));
     } finally {
       setSubmitting(false);
@@ -118,26 +111,8 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
                 <div>
                   <div className="font-medium text-[#0F172A]">Run the database schema in Supabase SQL Editor</div>
                   <p className="mt-0.5 text-xs text-[#64748B]">
-                    Creates all 5 tables, composite stock indexes, the default Admin account (<span className="font-mono">admin</span> / <span className="font-mono">admin123</span>), and row-locked RPC functions.
+                    Run <span className="font-mono text-[#0F172A]">supabase_schema.sql</span> from your repository to create all 5 tables, composite stock indexes, and row-locked RPC functions.
                   </p>
-                  <div className="mt-2.5 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={handleDownloadSchema}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-[#1E3A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Download supabase_schema.sql
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCopySchema}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#334155] hover:bg-[#F1F5F9] transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {copiedSchema ? <Check className="h-3.5 w-3.5 text-[#15803D]" /> : <Copy className="h-3.5 w-3.5" />}
-                      {copiedSchema ? 'Copied SQL' : 'Copy SQL'}
-                    </button>
-                  </div>
                 </div>
               </li>
               <li className="flex gap-3">
@@ -155,9 +130,9 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
               <li className="flex gap-3">
                 <span className="font-mono text-xs font-semibold text-[#1E3A5F]">03</span>
                 <div>
-                  <div className="font-medium text-[#0F172A]">Sign in with your User ID</div>
+                  <div className="font-medium text-[#0F172A]">Create and sign in with your administrator account</div>
                   <p className="mt-0.5 text-xs text-[#64748B]">
-                    Use <span className="font-mono text-[#0F172A]">admin</span> / <span className="font-mono text-[#0F172A]">admin123</span> for initial setup, then change the password and create unit accounts in Admin Panel.
+                    Insert your initial Super Admin account directly in Supabase SQL Editor, then sign in and create unit accounts in the Admin Panel.
                   </p>
                 </div>
               </li>
@@ -189,14 +164,15 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
                   User ID
                 </label>
                 <input
+                  ref={userIdRef}
                   id="login-user-id"
                   type="text"
                   autoComplete="username"
                   autoFocus
-                  value={userId}
-                  onChange={(e) => setUserId(e.target.value)}
-                  onBlur={() => setUserId((v) => normalizeUserId(v))}
-                  placeholder="e.g. admin"
+                  onBlur={(e) => {
+                    e.currentTarget.value = normalizeUserId(e.currentTarget.value);
+                  }}
+                  placeholder="Enter your User ID"
                   className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 font-mono text-sm text-[#0F172A] placeholder:font-sans placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
                 />
                 <p className="mt-1 text-[11px] text-[#64748B]">
@@ -209,11 +185,10 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
                   Password
                 </label>
                 <input
+                  ref={passwordRef}
                   id="login-password"
                   type="password"
                   autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter password"
                   className="mt-1.5 w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1E3A5F] focus:outline-none focus:ring-2 focus:ring-[#1E3A5F]/15"
                 />

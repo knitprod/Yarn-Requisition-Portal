@@ -138,6 +138,17 @@ CREATE INDEX IF NOT EXISTS idx_stock_summary_norm_key
     lower(trim(COALESCE(spinner, '')))
   );
 
+-- Expression index for latest-row lookup across upload dates (used by issue_from_store)
+CREATE INDEX IF NOT EXISTS idx_stock_summary_norm_key_latest
+  ON public.stock_summary (
+    lower(trim(allocated_order_wa)),
+    lower(trim(COALESCE(physical_count, ''))),
+    lower(trim(COALESCE(physical_lot, ''))),
+    lower(trim(COALESCE(spinner, ''))),
+    upload_date DESC,
+    stock_qty DESC
+  );
+
 CREATE TABLE IF NOT EXISTS public.requisitions (
   id bigserial PRIMARY KEY,
   challan_no text NOT NULL,
@@ -246,32 +257,31 @@ CREATE TABLE IF NOT EXISTS public.audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_log_timestamp ON public.audit_log (timestamp DESC);
 
 -- =============================================================================
--- 2. SEED DEFAULT ADMIN USER (password: admin123)
+-- 2. SUPER ADMIN ACCOUNT SETUP (NO HARDCODED USERNAMES OR PASSWORDS)
 -- =============================================================================
 
-INSERT INTO public.app_users (
-  user_id,
-  user_name,
-  designation,
-  assigned_unit,
-  password_hash,
-  user_type,
-  phone_number,
-  status,
-  permissions
-) VALUES (
-  'admin',
-  'Admin',
-  'Super Administrator',
-  'Head Office',
-  '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9',
-  'Super Admin',
-  '',
-  'Active',
-  ARRAY['summary','requisition','approvals','store','admin']
-)
-ON CONFLICT (user_id) DO UPDATE
-SET user_type = 'Super Admin';
+-- For a brand-new database only, create your initial Super Admin account manually in SQL Editor:
+-- INSERT INTO public.app_users (
+--   user_id,
+--   user_name,
+--   designation,
+--   assigned_unit,
+--   password_hash,
+--   user_type,
+--   phone_number,
+--   status,
+--   permissions
+-- ) VALUES (
+--   '<your_admin_id>',
+--   'Admin',
+--   'Super Administrator',
+--   'Head Office',
+--   encode(digest('<YOUR_STRONG_PASSWORD>', 'sha256'), 'hex'),
+--   'Super Admin',
+--   '',
+--   'Active',
+--   ARRAY['summary','requisition','approvals','store','admin']
+-- );
 
 -- =============================================================================
 -- 3. AUTH & LOOKUP RPC FUNCTIONS
@@ -1231,7 +1241,7 @@ BEGIN
 END;
 $$;
 
--- 4D. Issue From Store (deducts from TODAY's stock_summary row, tracks excess_issue)
+-- 4D. Issue From Store (deducts from latest matching stock_summary row regardless of upload_date, tracks excess_issue)
 DROP FUNCTION IF EXISTS public.issue_from_store(text, text, numeric, text);
 CREATE OR REPLACE FUNCTION public.issue_from_store(
   p_challan_no text,
@@ -1289,21 +1299,20 @@ BEGIN
              lower(trim(v_req.spinner)))
   );
 
-  -- Strictly lock TODAY's stock_summary row (Asia/Dhaka), including for older pending requisitions issued today
+  -- Lock the latest matching stock_summary row regardless of upload_date
   SELECT * INTO v_stock
   FROM public.stock_summary
-  WHERE upload_date = v_today
-    AND lower(trim(allocated_order_wa)) = lower(trim(v_req.allocated_order_wa))
+  WHERE lower(trim(allocated_order_wa)) = lower(trim(v_req.allocated_order_wa))
     AND lower(trim(COALESCE(physical_count, ''))) = lower(trim(v_req.physical_count))
     AND lower(trim(COALESCE(physical_lot, ''))) = lower(trim(v_req.physical_lot))
     AND lower(trim(COALESCE(spinner, ''))) = lower(trim(v_req.spinner))
-  ORDER BY stock_qty DESC, id ASC
+  ORDER BY upload_date DESC, stock_qty DESC, id ASC
   LIMIT 1
   FOR UPDATE;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'No stock_summary row found for today (%) matching Order %, Count %, Lot %, Spinner %. Upload today''s stock summary first.',
-      v_today, v_req.allocated_order_wa, v_req.physical_count, v_req.physical_lot, v_req.spinner;
+    RAISE EXCEPTION 'No stock_summary row found matching Order %, Count %, Lot %, Spinner %.',
+      v_req.allocated_order_wa, v_req.physical_count, v_req.physical_lot, v_req.spinner;
   END IF;
 
   v_excess := GREATEST(v_issued - v_req.required_qty, 0);
@@ -1340,14 +1349,14 @@ BEGIN
     trim(COALESCE(p_store_user, 'Store')),
     v_req.challan_no,
     format('Issued Qty: %s (Req: %s, Excess: %s) deducted from %s stock row #%s%s',
-      v_issued, v_req.required_qty, v_excess, v_today, v_stock.id,
+      v_issued, v_req.required_qty, v_excess, v_stock.upload_date, v_stock.id,
       CASE WHEN v_note_clean <> '' THEN ' | Note: ' || v_note_clean ELSE '' END)
   );
 
   RETURN jsonb_build_object(
     'requisition', to_jsonb(v_updated),
     'stock_summary_id', v_stock.id,
-    'stock_date', v_today,
+    'stock_date', v_stock.upload_date,
     'excess_issue_added', v_excess,
     'new_stock_qty', COALESCE(v_stock.stock_qty, 0) - v_issued
   );

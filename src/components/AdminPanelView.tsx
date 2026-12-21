@@ -135,8 +135,13 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
 
   async function handleDeleteUser(u: AppUser) {
     if (!isSuperAdmin) return;
-    if (u.id === currentUser.id || u.user_id.trim().toLowerCase() === 'admin') {
-      setMessage({ type: 'err', text: 'The root Super Admin account and your own active account cannot be deleted.' });
+    const activeSuperAdmins = users.filter((item) => item.user_type === 'Super Admin' && item.status === 'Active');
+    if (u.id === currentUser.id) {
+      setMessage({ type: 'err', text: 'Your own active account cannot be deleted.' });
+      return;
+    }
+    if (u.user_type === 'Super Admin' && u.status === 'Active' && activeSuperAdmins.length <= 1) {
+      setMessage({ type: 'err', text: 'The last remaining active Super Admin account cannot be deleted.' });
       return;
     }
     setDeletingId(u.id);
@@ -635,7 +640,11 @@ export function AdminPanelView({ currentUser, onCurrentUserUpdated }: AdminPanel
                             )}
                             {isSuperAdmin &&
                               u.id !== currentUser.id &&
-                              u.user_id.trim().toLowerCase() !== 'admin' &&
+                              !(
+                                u.user_type === 'Super Admin' &&
+                                u.status === 'Active' &&
+                                users.filter((item) => item.user_type === 'Super Admin' && item.status === 'Active').length <= 1
+                              ) &&
                               (confirmDeleteId === u.id ? (
                                 <>
                                   <button

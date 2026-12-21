@@ -50,8 +50,11 @@ export function StoreIssueView({
   const [lotBrandEditId, setLotBrandEditId] = useState<number | null>(null);
   const [lotBrandDraft, setLotBrandDraft] = useState<{ lot: string; spinner: string }>({ lot: '', spinner: '' });
   const [savingLotBrandId, setSavingLotBrandId] = useState<number | null>(null);
+  const [confirmRejectId, setConfirmRejectId] = useState<number | null>(null);
+  const [rejectingRowId, setRejectingRowId] = useState<number | null>(null);
   const isSuperAdmin = isSuperAdminUser(currentUser);
-  const canEditLotBrand = isAdminRole(currentUser.user_type) || isSuperAdmin;
+  const isSystemOrSuperAdmin = isAdminRole(currentUser.user_type) || isSuperAdmin;
+  const canEditLotBrand = isSystemOrSuperAdmin;
   const todayDhaka = getDhakaToday();
 
   const fetchStoreQueue = useCallback(async () => {
@@ -234,6 +237,38 @@ export function StoreIssueView({
     }
   }
 
+  async function handleReject(row: RequisitionRow) {
+    if (!isSystemOrSuperAdmin || row.status !== 'Approved') return;
+    const draft = drafts[row.id] ?? { qty: String(row.required_qty), note: '' };
+    setRejectingRowId(row.id);
+    setConfirmRejectId(null);
+    setMessage(null);
+    try {
+      const client = requireSupabase();
+      const { error } = await client.rpc('reject_requisition', {
+        p_challan_no: row.challan_no,
+        p_approver_name: currentUser.user_name,
+        p_note: draft.note.trim(),
+        p_id: row.id,
+      });
+      if (error) throw error;
+
+      setRows((curr) => curr.filter((item) => item.id !== row.id));
+      onPatchCombination(row, { queuedDelta: -Number(row.required_qty) });
+      setMessage({
+        type: 'ok',
+        text: `Rejected ${row.challan_no} (${row.allocated_order_wa}). Queued stock has been released.`,
+      });
+    } catch (err) {
+      setMessage({
+        type: 'err',
+        text: `[Reject ${row.challan_no}] ${extractSupabaseError(err, `Failed to reject ${row.challan_no}.`)}`,
+      });
+    } finally {
+      setRejectingRowId(null);
+    }
+  }
+
   function startLotBrandEdit(row: RequisitionRow) {
     setLotBrandEditId(row.id);
     setLotBrandDraft({
@@ -300,7 +335,7 @@ export function StoreIssueView({
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#0F172A]">Yarn Store Issue</h1>
           <p className="mt-0.5 text-xs text-[#64748B]">
-            Issuing deducts from today’s (<span className="font-mono">{todayDhaka}</span>) stock_summary row, including older approved challans. Any over-issue is recorded in <span className="font-mono">excess_issue</span>.
+            Issuing matches Order, Count, Lot &amp; Spinner against the latest uploaded <span className="font-mono">stock_summary</span> row (regardless of upload date). Any over-issue is recorded in <span className="font-mono">excess_issue</span>.
           </p>
         </div>
 
@@ -544,12 +579,42 @@ export function StoreIssueView({
                               />
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || rejectingRowId === row.id}
                                 onClick={() => void handleSetIssued(row)}
                                 className="rounded bg-[#1E3A5F] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#162C49] disabled:opacity-50 active:scale-[0.97] transition-transform"
                               >
                                 {isBusy ? 'Issuing...' : 'Set Issued'}
                               </button>
+                              {isSystemOrSuperAdmin &&
+                                (confirmRejectId === row.id ? (
+                                  <span className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={rejectingRowId === row.id}
+                                      onClick={() => void handleReject(row)}
+                                      className="rounded bg-[#B91C1C] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#991B1B] disabled:opacity-50 whitespace-nowrap shrink-0"
+                                    >
+                                      {rejectingRowId === row.id ? 'Rejecting...' : 'Confirm Reject'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={rejectingRowId === row.id}
+                                      onClick={() => setConfirmRejectId(null)}
+                                      className="rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                                    >
+                                      No
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy || rejectingRowId === row.id}
+                                    onClick={() => setConfirmRejectId(row.id)}
+                                    className="rounded border border-[#FECACA] bg-[#FEF2F2] px-2 py-1 text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEE2E2] disabled:opacity-50 whitespace-nowrap shrink-0"
+                                  >
+                                    Reject
+                                  </button>
+                                ))}
                             </>
                           )}
                           {canEditLotBrand && !isSuperAdmin && lotBrandEditId !== row.id && (

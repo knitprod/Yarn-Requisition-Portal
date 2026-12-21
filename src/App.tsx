@@ -24,7 +24,7 @@ import { getDhakaToday } from './lib/date';
 import { clearStockCache, readStockCache, writeStockCache } from './lib/stockCache';
 import { extractSupabaseError, requireSupabase } from './lib/supabase';
 import type { ParsedStockInsertRow } from './lib/sheetParser';
-import type { AppUser, ModuleKey, RequisitionRow, StockCombination } from './types';
+import { isSuperAdminUser, type AppUser, type ModuleKey, type RequisitionRow, type StockCombination } from './types';
 
 type ActiveRouteKey = ModuleKey | 'dashboard' | 'db_status';
 
@@ -32,7 +32,7 @@ interface NavItem {
   key: ActiveRouteKey;
   label: string;
   icon: typeof FileSpreadsheet;
-  rootAdminOnly?: boolean;
+  superAdminOnly?: boolean;
   alwaysVisible?: boolean;
 }
 
@@ -43,7 +43,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'approvals', label: 'Approvals', icon: CheckSquare },
   { key: 'store', label: 'Store Issue', icon: PackageCheck },
   { key: 'admin', label: 'Admin Panel', icon: Shield },
-  { key: 'db_status', label: 'DB Status', icon: Activity, rootAdminOnly: true },
+  { key: 'db_status', label: 'DB Status', icon: Activity, superAdminOnly: true },
 ];
 
 function isBlankOrder(val: string): boolean {
@@ -125,13 +125,13 @@ function readStoredSession(): StoredSession | null {
     if (!parsed?.user?.user_id || !parsed.user.user_name) return null;
     const validTabs = new Set<ActiveRouteKey>(NAV_ITEMS.map((n) => n.key));
     const user = parsed.user;
-    const isAdminUser = (user.user_id ?? '').trim().toLowerCase() === 'admin';
+    const canAccessDbStatus = isSuperAdminUser(user);
     const perms = new Set(Array.isArray(user.permissions) ? user.permissions : []);
     let tab: ActiveRouteKey =
       parsed.activeTab && validTabs.has(parsed.activeTab) ? parsed.activeTab : 'dashboard';
-    if (tab === 'db_status' && !isAdminUser) tab = 'dashboard';
+    if (tab === 'db_status' && !canAccessDbStatus) tab = 'dashboard';
     if (tab !== 'db_status' && tab !== 'dashboard' && perms.size > 0 && !perms.has(tab)) {
-      const firstAllowed = NAV_ITEMS.find((item) => item.alwaysVisible || (!item.rootAdminOnly && perms.has(item.key as ModuleKey)));
+      const firstAllowed = NAV_ITEMS.find((item) => item.alwaysVisible || (!item.superAdminOnly && perms.has(item.key as ModuleKey)));
       tab = firstAllowed?.key ?? 'dashboard';
     }
     return {
@@ -210,15 +210,15 @@ export default function App() {
 
   const todayDhaka = getDhakaToday();
 
-  const isRootAdmin = (currentUser?.user_id ?? '').trim().toLowerCase() === 'admin';
+  const isSuperAdmin = isSuperAdminUser(currentUser);
 
   const authorizedNav = useMemo(() => {
     if (!currentUser) return [];
     const perms = new Set(currentUser.permissions ?? []);
-    const isAdminUser = (currentUser.user_id ?? '').trim().toLowerCase() === 'admin';
+    const canAccessDbStatus = isSuperAdminUser(currentUser);
     return NAV_ITEMS.filter((item) => {
       if (item.alwaysVisible) return true;
-      if (item.rootAdminOnly) return isAdminUser;
+      if (item.superAdminOnly) return canAccessDbStatus;
       return perms.has(item.key as ModuleKey);
     });
   }, [currentUser]);
@@ -841,11 +841,11 @@ export default function App() {
           created_at: String(data.created_at ?? ''),
         };
         setCurrentUser(refreshed);
-        const isAdminUser = refreshed.user_id.trim().toLowerCase() === 'admin';
+        const canAccessDbStatus = isSuperAdminUser(refreshed);
         const perms = new Set(refreshed.permissions);
         setActiveTab((prevTab) => {
           if (prevTab === 'dashboard') return prevTab;
-          if (prevTab === 'db_status' && isAdminUser) return prevTab;
+          if (prevTab === 'db_status' && canAccessDbStatus) return prevTab;
           if (prevTab !== 'db_status' && perms.has(prevTab)) return prevTab;
           return 'dashboard';
         });
@@ -867,8 +867,8 @@ export default function App() {
 
   function handleCurrentUserUpdated(updated: AppUser) {
     setCurrentUser(updated);
-    const isAdminUser = (updated.user_id ?? '').trim().toLowerCase() === 'admin';
-    if (activeTab === 'dashboard' || (activeTab === 'db_status' && isAdminUser)) {
+    const canAccessDbStatus = isSuperAdminUser(updated);
+    if (activeTab === 'dashboard' || (activeTab === 'db_status' && canAccessDbStatus)) {
       writeStoredSession(updated, activeTab);
       return;
     }
@@ -1102,7 +1102,7 @@ export default function App() {
                   currentUser={currentUser}
                   onCurrentUserUpdated={handleCurrentUserUpdated}
                 />
-              ) : activeTab === 'db_status' && isRootAdmin ? (
+              ) : activeTab === 'db_status' && isSuperAdmin ? (
                 <DatabaseStatusView
                   cachedCount={stockIndexMode === 'orders_index' ? availableOrders.length : combinations.length}
                   cachedLabel={stockIndexMode === 'orders_index' ? 'orders cached' : 'items'}

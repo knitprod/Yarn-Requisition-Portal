@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, Database, Trash2, Download, Check, Copy, AlertCircle, CheckCircle2 } from 'lucide-react';
-import schemaSql from '../../supabase_schema.sql?raw';
+import { RefreshCw, Database, Trash2, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { formatDateTimeDhaka } from '../lib/date';
 import { extractSupabaseError, requireSupabase, supabaseConfigStatus } from '../lib/supabase';
 
@@ -41,7 +40,6 @@ export function DatabaseStatusView({
   const [refreshingCache, setRefreshingCache] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [copiedSql, setCopiedSql] = useState(false);
 
   const runConnectionChecks = useCallback(async () => {
     setChecking(true);
@@ -124,28 +122,6 @@ export function DatabaseStatusView({
     } finally {
       setClearingCache(false);
     }
-  }
-
-  async function handleCopySql() {
-    try {
-      await navigator.clipboard.writeText(schemaSql);
-      setCopiedSql(true);
-      setTimeout(() => setCopiedSql(false), 2000);
-    } catch {
-      setActionMsg({ type: 'err', text: 'Could not copy SQL. Use Download SQL instead.' });
-    }
-  }
-
-  function handleDownloadSql() {
-    const blob = new Blob([schemaSql], { type: 'text/sql;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'supabase_schema.sql';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
   }
 
   const allOk = results.length > 0 && results.every((r) => r.ok);
@@ -345,28 +321,10 @@ export function DatabaseStatusView({
         </div>
       </section>
 
-      {/* Schema Actions */}
-      <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E2E8F0] bg-white px-5 py-4">
+      {/* Schema Note */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white px-5 py-4">
         <div className="text-xs text-[#475569]">
-          Need to update indexes, RLS policies, or atomic RPC functions in Supabase SQL Editor?
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleCopySql()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#334155] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
-          >
-            {copiedSql ? <Check className="h-3.5 w-3.5 text-[#15803D]" /> : <Copy className="h-3.5 w-3.5" />}
-            {copiedSql ? 'Copied SQL' : 'Copy Schema SQL'}
-          </button>
-          <button
-            type="button"
-            onClick={handleDownloadSql}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#334155] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Download SQL
-          </button>
+          To update indexes, policies, or atomic RPC functions, run <span className="font-mono text-[#0F172A]">supabase_schema.sql</span> directly from your private repository in the Supabase SQL Editor. The raw schema is intentionally kept out of the public website bundle.
         </div>
       </section>
     </div>
